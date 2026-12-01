@@ -1,5 +1,7 @@
 # @dosya-dev/shared
 
+dosya.dev is cloud storage for photographers, video editors and small teams who work with large files, with no download fees.
+
 Shared TypeScript types and utilities for [dosya.dev](https://dosya.dev) clients.
 
 ## Install

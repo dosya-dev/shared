@@ -132,6 +132,13 @@ const RULES: Rule[] = [
   rule('POST', '/api/billing/portal', 'billing_portal_open'),
   rule('POST', '/api/billing/coupon/validate', 'coupon_apply'),
 
+  // In-app feedback
+  rule('POST', '/api/feedback', 'feedback_sent'),
+  rule('POST', '/api/feedback/exit', 'exit_reason_given'),
+  rule('POST', `/api/feedback/survey/${ID}/shown`, 'survey_shown'),
+  rule('POST', `/api/feedback/survey/${ID}/answer`, 'survey_answered'),
+  rule('POST', `/api/feedback/survey/${ID}/skip`, 'survey_skipped'),
+
   // Support
   rule('POST', '/api/support/chat/start', 'support_chat_start'),
   rule('POST', '/api/support/chat/rating', 'support_chat_rating'),

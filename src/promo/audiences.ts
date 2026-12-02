@@ -56,6 +56,7 @@ const FEATURE_GROUP_CONNECT = "Connect anything";
 const FEATURE_GROUP_STORAGE = "Storage and sync";
 const FEATURE_GROUP_PRIVACY = "Privacy and security";
 const FEATURE_GROUP_MONEY = "Money";
+const FEATURE_GROUP_SHARING = "Sharing";
 
 export const PROMO_AUDIENCES = {
     synology: {
@@ -73,7 +74,7 @@ export const PROMO_AUDIENCES = {
         steps: [
             "Create a free dosya account, then an S3 key under Profile > API keys.",
             "In Hyper Backup, add a data backup task: S3 Storage, Custom Server URL, s3.dosya.dev.",
-            "Pick your shared folders and a schedule. Setup takes about 15 minutes.",
+            "Pick your shared folders and a schedule, then set Multipart Upload Part Size to 64 MB before the first run. Setup takes about 15 minutes.",
         ],
         guide: { href: "/nas-cloud-backup/synology-hyper-backup/", label: "Read the Hyper Backup guide" },
         keywords: ["synology", "hyper backup", "diskstation", "dsm 7"],
@@ -221,6 +222,26 @@ export const PROMO_AUDIENCES = {
         },
         plan: "business",
         keywords: ["family", "families", "kids", "household"],
+    },
+    photographers: {
+        id: "photographers",
+        label: "Photographers",
+        headline: "of storage for your shoots and client galleries.",
+        sub: "Publish Lightroom Classic collections as client galleries with the free plug-in, get your clients' picks back in your catalog, and keep your originals beside them. RAW previews in the browser, and no egress fees.",
+        lead: FEATURE_GROUP_SHARING,
+        trust: "Free Lightroom Classic plug-in",
+        card: {
+            headline: "Client galleries from Lightroom, and room for the RAWs.",
+            sub: "Free Lightroom Classic plug-in, client picks back in your catalog, RAW previews, no egress fees.",
+        },
+        plan: "business",
+        steps: [
+            "Create a free dosya account, then install the free dosya.dev plug-in from Adobe Exchange.",
+            "In Lightroom Classic, connect your account and publish a collection. It becomes a client gallery, with a password and expiry if you want them.",
+            "Your client marks favourites without an account. Sync their picks back into your catalog from Plug-in Extras.",
+        ],
+        guide: { href: "/integration/lightroom/", label: "See the Lightroom Classic plug-in" },
+        keywords: ["photographer", "photographers", "lightroom", "client gallery", "client galleries", "proofing", "raw files"],
     },
     photos: {
         id: "photos",

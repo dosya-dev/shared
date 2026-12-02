@@ -24,6 +24,16 @@ describe("the relay's allow-list", () => {
     });
 });
 
+describe("activityFromApi feedback routes", () => {
+    it("maps each feedback route to its event with no params", () => {
+        expect(activityFromApi("POST", "/api/feedback")).toEqual({ name: "feedback_sent" });
+        expect(activityFromApi("POST", "/api/feedback/exit")).toEqual({ name: "exit_reason_given" });
+        expect(activityFromApi("POST", "/api/feedback/survey/sv_123/shown")).toEqual({ name: "survey_shown" });
+        expect(activityFromApi("POST", "/api/feedback/survey/sv_123/answer")).toEqual({ name: "survey_answered" });
+        expect(activityFromApi("POST", "/api/feedback/survey/sv_123/skip")).toEqual({ name: "survey_skipped" });
+    });
+});
+
 describe("cleanRelayEvent", () => {
     it("passes a catalogue event with its category parameters", () => {
         expect(cleanRelayEvent("login", { method: "google" })).toEqual({ name: "login", params: { method: "google" } });

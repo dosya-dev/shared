@@ -78,6 +78,8 @@ describe("guessAudience", () => {
         expect(guessAudience("What is WebDAV and when is it the right choice?", "Compared with SFTP and S3 for mounting.")?.id).toBe("webdav");
         expect(guessAudience("Using rclone with S3-compatible storage", "How to mount a bucket.")?.id).toBe("rclone");
         expect(guessAudience("Duplicate files: where they come from", "Photo libraries are the usual source.")?.id).toBe("photos");
+        expect(guessAudience("Cloud storage for photographers: what to look for")?.id).toBe("photographers");
+        expect(guessAudience("Client galleries from Lightroom Classic", "Share photos with clients.")?.id).toBe("photographers");
     });
     it("returns null when nothing matches", () => {
         expect(guessAudience("How to write a good share link password")).toBeNull();

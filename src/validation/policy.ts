@@ -581,6 +581,24 @@ export interface SharePasswordContext {
 }
 
 /**
+ * How many UTF-16 units of a link or lock password count toward its minimum
+ * length: the ones left once control and invisible format characters are
+ * removed and the ends are trimmed. Eight NUL bytes, or NULs between spaces,
+ * used to pass the eight-character floor and produce a "protected" link that
+ * anyone guessing an empty-looking password could open (bug bounty
+ * 2026-11-28, report 05). The password is still stored exactly as typed; this
+ * only decides whether it is long enough.
+ */
+export function visiblePasswordLength(password: string): number {
+    // INVISIBLE_CHARS is the same set the name rules use (C0/C1 controls and
+    // the zero-width and format characters), written out so every engine
+    // that gets a copy of this file runs it unchanged.
+    let kept = "";
+    for (const c of password) if (!INVISIBLE_CHARS.test(c)) kept += c;
+    return kept.trim().length;
+}
+
+/**
  * The rule `lib/share/create.ts` applies, in its order. An empty password is
  * legal unless full_lock or the workspace demands one; a non-empty password has
  * a floor.
@@ -589,14 +607,15 @@ export function validateSharePassword(
     password: string | null | undefined,
     ctx: SharePasswordContext = {},
 ): string | null {
-    const pw = (password ?? "").trim();
-    if (ctx.lockMode === "full_lock" && pw.length === 0) {
+    const raw = (password ?? "").trim();
+    const visible = visiblePasswordLength(raw);
+    if (ctx.lockMode === "full_lock" && visible === 0) {
         return "Full lock mode requires a password";
     }
-    if (ctx.forceSharePassword && pw.length === 0) {
+    if (ctx.forceSharePassword && visible === 0) {
         return "This workspace requires a password on all share links";
     }
-    if (pw.length > 0 && pw.length < LIMITS.SHARE_PASSWORD_MIN) {
+    if (raw.length > 0 && visible < LIMITS.SHARE_PASSWORD_MIN) {
         return `Password must be at least ${LIMITS.SHARE_PASSWORD_MIN} characters`;
     }
     return null;

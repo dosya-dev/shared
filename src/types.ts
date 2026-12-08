@@ -40,6 +40,12 @@ export interface Workspace {
   icon_image_url?: string | null;
   owner_id: string;
   created_at: string;
+  /** 1 when an admin switched Album on for this workspace (attached by GET /api/workspaces). */
+  album_enabled?: 0 | 1;
+  /** 1 when an admin switched Album search on for this workspace (attached by GET /api/workspaces). */
+  album_search_enabled?: 0 | 1;
+  /** Non-zero for an end-to-end encrypted workspace; Album never opens there. */
+  e2ee_mode?: number;
   /**
    * Per-workspace storage, attached by GET /api/workspaces.
    *

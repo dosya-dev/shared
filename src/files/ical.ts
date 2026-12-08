@@ -416,12 +416,33 @@ function parseRule(value: string, fallbackTz: string | null): IcalRule | null {
     }
     const freq = parts.FREQ?.toUpperCase() as IcalRule["freq"] | undefined;
     if (!freq || !["SECONDLY", "MINUTELY", "HOURLY", "DAILY", "WEEKLY", "MONTHLY", "YEARLY"].includes(freq)) return null;
-    const ints = (s: string | undefined) => (s ? s.split(",").map((x) => parseInt(x, 10)).filter((x) => Number.isFinite(x) && x !== 0) : []);
+    // Each list keeps one copy of each value inside its RFC 5545 range. A
+    // repeated or impossible entry (BYDAY=99MO,99MO,...) can never select a
+    // date, but it still costs a scan for every period the rule walks, so it
+    // is dropped here rather than left to fail later.
+    const ints = (s: string | undefined, max: number) => {
+        const out: number[] = [];
+        for (const x of s ? s.split(",").map((v) => parseInt(v, 10)) : []) {
+            if (Number.isFinite(x) && x !== 0 && Math.abs(x) <= max && !out.includes(x)) out.push(x);
+        }
+        return out;
+    };
+    // Ordinals count within the year only in a YEARLY rule without BYMONTH
+    // (up to 53 of a weekday); otherwise within a month (up to 5). DAILY and
+    // WEEKLY rules read the weekday alone, so one entry per weekday is enough.
+    const maxNth = freq === "YEARLY" && !parts.BYMONTH ? 53 : 5;
+    const weekdayOnly = freq === "DAILY" || freq === "WEEKLY";
     const byDay: IcalRule["byDay"] = [];
     for (const raw of (parts.BYDAY ?? "").split(",")) {
         const m = /^([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)$/i.exec(raw.trim());
-        if (m) byDay.push({ n: m[1] ? parseInt(m[1], 10) : 0, wd: m[2].toUpperCase() as IcalWeekday });
+        if (!m) continue;
+        const n = m[1] ? parseInt(m[1], 10) : 0;
+        const wd = m[2].toUpperCase() as IcalWeekday;
+        if (!weekdayOnly && Math.abs(n) > maxNth) continue;
+        if (!byDay.some((x) => x.wd === wd && (weekdayOnly || x.n === n))) byDay.push({ n, wd });
     }
+    const byMonthDay = ints(parts.BYMONTHDAY, 31);
+    const bySetPos = ints(parts.BYSETPOS, 366);
     const wkst = (parts.WKST?.toUpperCase() ?? "MO") as IcalWeekday;
     const interval = Math.max(1, parseInt(parts.INTERVAL ?? "1", 10) || 1);
     const count = parts.COUNT ? Math.max(0, parseInt(parts.COUNT, 10) || 0) : null;
@@ -431,12 +452,17 @@ function parseRule(value: string, fallbackTz: string | null): IcalRule | null {
         count,
         until: parts.UNTIL ? parseTime(parts.UNTIL, {}, fallbackTz) : null,
         byDay,
-        byMonthDay: ints(parts.BYMONTHDAY),
-        byMonth: ints(parts.BYMONTH).filter((x) => x >= 1 && x <= 12),
-        bySetPos: ints(parts.BYSETPOS),
+        byMonthDay,
+        byMonth: ints(parts.BYMONTH, 12).filter((x) => x >= 1),
+        bySetPos,
         wkst: WEEKDAYS.includes(wkst) ? wkst : "MO",
         unsupported: ["SECONDLY", "MINUTELY", "HOURLY"].includes(freq)
-            || ["BYHOUR", "BYMINUTE", "BYSECOND", "BYWEEKNO", "BYYEARDAY"].some((k) => k in parts),
+            || ["BYHOUR", "BYMINUTE", "BYSECOND", "BYWEEKNO", "BYYEARDAY"].some((k) => k in parts)
+            // A list that named values but kept none (BYDAY=99MO) selects
+            // nothing; expanding it as if the list were absent would invent dates.
+            || (byDay.length === 0 && /\d(MO|TU|WE|TH|FR|SA|SU)/i.test(parts.BYDAY ?? ""))
+            || (byMonthDay.length === 0 && /[1-9]/.test(parts.BYMONTHDAY ?? ""))
+            || (bySetPos.length === 0 && /[1-9]/.test(parts.BYSETPOS ?? "")),
     };
 }
 
@@ -453,13 +479,38 @@ function parsePerson(p: Prop): IcalPerson {
     };
 }
 
-const CONFERENCE_RE = /https:\/\/(?:meet\.google\.com\/[a-z0-9-]+|[\w.-]*zoom\.us\/(?:j|my|s|w)\/[\w?=.&/-]+|teams\.microsoft\.com\/l\/meetup-join\/[^\s<>"]+|[\w.-]*webex\.com\/[^\s<>"]+|whereby\.com\/[\w-]+|meet\.jit\.si\/[\w-]+)/i;
+/**
+ * Providers whose links get the "Join call" treatment. A host matches only when
+ * it IS one of these or a real subdomain of one (`us02web.zoom.us`), never when
+ * it merely ends in the same letters (`evil-webex.com`, `attacker-zoom.us`).
+ */
+const CONFERENCE_HOSTS = ["meet.google.com", "zoom.us", "teams.microsoft.com", "webex.com", "whereby.com", "meet.jit.si"];
+
+// Every alternative is anchored on the host right after `https://`, and the
+// subdomain wildcards need a dot boundary before the provider's domain.
+const CONFERENCE_RE = /https:\/\/(?:meet\.google\.com\/[a-z0-9-]+|(?:[a-z0-9-]+\.)*zoom\.us\/(?:j|my|s|w)\/[\w?=.&/-]+|teams\.microsoft\.com\/l\/meetup-join\/[^\s<>"]+|(?:[a-z0-9-]+\.)*webex\.com\/[^\s<>"]+|whereby\.com\/[\w-]+|meet\.jit\.si\/[\w-]+)/i;
+
+/**
+ * Whether a URL is an https link to one of the known video-call providers.
+ * Parsed by hand (no `URL`, which React Native only half implements): the host
+ * runs from after `https://` to the first `/`, `?` or `#`, so user-info (`@`)
+ * and ports (`:`) are refused outright.
+ */
+export function isConferenceUrl(url: string | null): boolean {
+    if (!url) return false;
+    const m = /^https:\/\/([a-z0-9.-]+)(?:[/?#]|$)/i.exec(url.trim());
+    if (!m) return false;
+    const host = m[1].toLowerCase().replace(/\.$/, "");
+    return CONFERENCE_HOSTS.some((d) => host === d || host.endsWith("." + d));
+}
 
 /** A video-call link in a block of text, if there is one. */
 export function findConferenceLink(text: string | null): string | null {
     if (!text) return null;
     const m = CONFERENCE_RE.exec(text);
-    return m ? m[0].replace(/[).,;]+$/, "") : null;
+    if (!m) return null;
+    const link = m[0].replace(/[).,;]+$/, "");
+    return isConferenceUrl(link) ? link : null;
 }
 
 // ── Parse ──────────────────────────────────────────────────────────────────
@@ -538,7 +589,7 @@ export function parseIcal(text: string): IcalCalendar {
             case "RECURRENCE-ID": (ev as { _recid?: Prop })._recid = p; break;
             case "ORGANIZER": ev.organizer = parsePerson(p); break;
             case "ATTENDEE": ev.attendees!.push(parsePerson(p)); break;
-            case "X-GOOGLE-CONFERENCE": ev.conference = p.value.trim() || null; break;
+            case "X-GOOGLE-CONFERENCE": ev.conference = isConferenceUrl(p.value) ? p.value.trim() : null; break;
         }
     });
     return cal;
@@ -601,21 +652,28 @@ const weekdayOf = (y: number, mo: number, d: number) => new Date(Date.UTC(y, mo 
 /** A civil date as a sortable number, yyyymmdd. */
 const ymd = (y: number, mo: number, d: number) => y * 10_000 + mo * 100 + d;
 
-/** The days of month `mo` a BYDAY list selects (ordinals count within the month). */
-function monthByDay(y: number, mo: number, byDay: IcalRule["byDay"]): number[] {
-    const last = daysIn(y, mo);
+/**
+ * The 0-based day offsets, within a run of `len` days whose first day is
+ * weekday `firstWd`, that a BYDAY list selects (n = 0: every such weekday,
+ * otherwise the nth from the start or, negative, from the end). Arithmetic
+ * rather than a day-by-day scan, so a period costs the same whatever its length.
+ */
+function byDayOffsets(firstWd: number, len: number, byDay: IcalRule["byDay"]): number[] {
     const out: number[] = [];
     for (const { n, wd } of byDay) {
-        const want = wdIndex(wd);
-        const all: number[] = [];
-        for (let d = 1; d <= last; d++) if (weekdayOf(y, mo, d) === want) all.push(d);
-        if (n === 0) out.push(...all);
-        else {
-            const pick = n > 0 ? all[n - 1] : all[all.length + n];
-            if (pick !== undefined) out.push(pick);
-        }
+        const first = (wdIndex(wd) - firstWd + 7) % 7;
+        if (first >= len) continue;
+        const count = Math.floor((len - 1 - first) / 7) + 1;
+        if (n === 0) for (let o = first; o < len; o += 7) out.push(o);
+        else if (n > 0) { if (n <= count) out.push(first + 7 * (n - 1)); }
+        else if (-n <= count) out.push(first + 7 * (count + n));
     }
     return out;
+}
+
+/** The days of month `mo` a BYDAY list selects (ordinals count within the month). */
+function monthByDay(y: number, mo: number, byDay: IcalRule["byDay"]): number[] {
+    return byDayOffsets(weekdayOf(y, mo, 1), daysIn(y, mo), byDay).map((o) => o + 1);
 }
 
 function monthDays(y: number, mo: number, list: number[]): number[] {
@@ -678,12 +736,10 @@ function periodDates(rule: IcalRule, start: IcalTime, y: number, mo: number, d: 
             const months = byMonth.length ? byMonth : (byDay.length && !byMonthDay.length ? [] : [start.mo]);
             if (months.length === 0) {
                 // BYDAY without BYMONTH in a YEARLY rule: ordinals count within the year.
-                for (const { n, wd } of byDay) {
-                    const want = wdIndex(wd);
-                    const all: number[] = [];
-                    for (let m = 1; m <= 12; m++) for (let x = 1; x <= daysIn(y, m); x++) if (weekdayOf(y, m, x) === want) all.push(ymd(y, m, x));
-                    if (n === 0) dates.push(...all);
-                    else { const pick = n > 0 ? all[n - 1] : all[all.length + n]; if (pick !== undefined) dates.push(pick); }
+                const len = daysIn(y, 2) === 29 ? 366 : 365;
+                for (const o of byDayOffsets(weekdayOf(y, 1, 1), len, byDay)) {
+                    const a = new Date(Date.UTC(y, 0, 1 + o));
+                    dates.push(ymd(a.getUTCFullYear(), a.getUTCMonth() + 1, a.getUTCDate()));
                 }
             } else {
                 for (const m of months) {
@@ -714,10 +770,26 @@ export interface ExpandOptions {
     maxPerEvent?: number;
     /** Upper bound on occurrences overall. */
     maxTotal?: number;
+    /**
+     * Upper bound on repeat-rule work for the whole calendar, in periods
+     * walked weighted by the BY* entries each one evaluates. The occurrence
+     * caps only count what a rule emits, so a rule that emits nothing would
+     * otherwise cost as much as the window allows. Once spent, the remaining
+     * repeating events show their first occurrence and RDATEs only.
+     */
+    maxWork?: number;
 }
 
+/**
+ * A rule that has gone this long (calendar time) without producing an
+ * occurrence is abandoned. Real shapes recover well inside it (a leap-day
+ * rule skips at most eight years); a dead one (an ordinal no year has) would
+ * otherwise walk every period to the end of its window.
+ */
+const MAX_IDLE_MS = 50 * 366 * DAY_MS;
+
 /** Starts (as IcalTime, same zone and time of day as DTSTART) a repeating event produces. */
-function ruleStarts(ev: IcalEvent, rule: IcalRule, toEpochMs: number, max: number): IcalTime[] {
+function ruleStarts(ev: IcalEvent, rule: IcalRule, toEpochMs: number, max: number, budget: { work: number } = { work: Infinity }): IcalTime[] {
     const s = ev.start;
     const out: IcalTime[] = [s];
     if (rule.unsupported) return out;
@@ -734,6 +806,9 @@ function ruleStarts(ev: IcalEvent, rule: IcalRule, toEpochMs: number, max: numbe
         y = a.getUTCFullYear(); mo = a.getUTCMonth() + 1; d = a.getUTCDate();
     }
     let produced = 1;
+    // What one period costs to evaluate, charged against the calendar's budget.
+    const perPeriod = 1 + rule.byDay.length * Math.max(1, rule.byMonth.length) + rule.byMonthDay.length + rule.bySetPos.length;
+    let lastHit = Date.UTC(s.y, s.mo - 1, s.d);
     // Periods walked, so a rule that never matches (BYMONTHDAY=31 in a
     // FEB-only rule) cannot spin forever.
     for (let period = 0; period < 50_000 && produced < limit && out.length < max; period++) {
@@ -743,20 +818,28 @@ function ruleStarts(ev: IcalEvent, rule: IcalRule, toEpochMs: number, max: numbe
         else if (rule.freq === "WEEKLY") { const a = new Date(Date.UTC(y, mo - 1, d + step * 7)); py = a.getUTCFullYear(); pm = a.getUTCMonth() + 1; pd = a.getUTCDate(); }
         else if (rule.freq === "MONTHLY") { const m0 = mo - 1 + step; py = y + Math.floor(m0 / 12); pm = (m0 % 12) + 1; pd = 1; }
         else if (rule.freq === "YEARLY") { py = y + step; pm = 1; pd = 1; }
+        const periodMs = Date.UTC(py, pm - 1, pd);
+        // Past the representable date range (a huge INTERVAL): NaN would
+        // defeat the window check below, so stop here instead.
+        if (!Number.isFinite(periodMs)) break;
         // The whole period lies past the window: nothing later can be inside it.
-        if (Date.UTC(py, pm - 1, pd) - 2 * DAY_MS > Math.min(toEpochMs, untilMs)) break;
+        if (periodMs - 2 * DAY_MS > Math.min(toEpochMs, untilMs)) break;
+        if (periodMs - lastHit > MAX_IDLE_MS) break;
+        const dates = periodDates(rule, s, py, pm, pd);
+        budget.work -= perPeriod + dates.length;
         let stop = false;
-        for (const n of periodDates(rule, s, py, pm, pd)) {
+        for (const n of dates) {
             if (n <= startKey) continue;
             const t = at(n);
             const ms = toEpoch(t);
             if (ms > untilMs) { stop = true; break; }
             if (ms >= toEpochMs) { stop = true; break; }
             out.push(t);
+            lastHit = periodMs;
             produced++;
             if (produced >= limit || out.length >= max) { stop = true; break; }
         }
-        if (stop) break;
+        if (stop || budget.work <= 0) break;
     }
     return out;
 }
@@ -777,6 +860,7 @@ function instantKey(t: IcalTime): string {
 export function expandOccurrences(cal: IcalCalendar, opts: ExpandOptions): IcalOccurrence[] {
     const maxPer = opts.maxPerEvent ?? 5_000;
     const maxTotal = opts.maxTotal ?? 250_000;
+    const budget = { work: opts.maxWork ?? 4_000_000 };
     const overrides = new Map<string, Map<string, IcalEvent>>();
     const masters = new Set<string>();
     for (const ev of cal.events) {
@@ -804,7 +888,7 @@ export function expandOccurrences(cal: IcalCalendar, opts: ExpandOptions): IcalO
             return;
         }
         if (!ev.rule && ev.rdates.length === 0) { push(ev, ev.start, false, idx); return; }
-        const starts = ev.rule ? ruleStarts(ev, ev.rule, opts.to, maxPer) : [ev.start];
+        const starts = ev.rule && budget.work > 0 ? ruleStarts(ev, ev.rule, opts.to, maxPer, budget) : [ev.start];
         const seen = new Set(starts.map(instantKey));
         for (const r of ev.rdates) {
             const k = instantKey(r);

@@ -156,7 +156,8 @@ export function validateEmail(email: string): string | null {
 /* ── Password ────────────────────────────────────────────────────────────── */
 
 /**
- * Length only, both ends. Returns null when valid.
+ * Length at both ends, plus (when the caller knows it) not the account's own
+ * email. Returns null when valid.
  *
  * Deliberately NO composition rules (upper/lower/digit/special). Forcing a
  * character mix pushes people toward short, mangled, hard-to-remember passwords
@@ -166,14 +167,34 @@ export function validateEmail(email: string): string | null {
  * trivially short password is still refused; the upper bound caps an
  * unbounded-input DoS (see LIMITS.PASSWORD_MAX) without touching any real one.
  */
-export function validatePassword(password: string): string | null {
+export function validatePassword(password: string, email?: string | null): string | null {
     if (password.length < LIMITS.PASSWORD_MIN) {
         return `Password must be at least ${LIMITS.PASSWORD_MIN} characters`;
     }
     if (password.length > LIMITS.PASSWORD_MAX) {
         return `Password must be at most ${LIMITS.PASSWORD_MAX} characters`;
     }
+    if (email && passwordMatchesEmail(password, email)) {
+        return "Password can't be your email address";
+    }
     return null;
+}
+
+/**
+ * True when the password is the account's own email, or the part before the @,
+ * ignoring case and surrounding spaces. NIST SP 800-63B asks verifiers to refuse
+ * "context-specific words, such as the name of the service, the username" - and
+ * the email IS the username here: anyone who knows it would try it first.
+ * Deliberately exact matches only: "alice" refused, "alice-likes-long-walks" not,
+ * because a passphrase that merely contains a name is not the guessable case.
+ */
+export function passwordMatchesEmail(password: string, email: string): boolean {
+    const pw = password.trim().toLowerCase();
+    const addr = email.trim().toLowerCase();
+    if (!pw || !addr) return false;
+    if (pw === addr) return true;
+    const at = addr.lastIndexOf("@");
+    return at > 0 && pw === addr.slice(0, at);
 }
 
 /* ── Display name ────────────────────────────────────────────────────────── */

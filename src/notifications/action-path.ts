@@ -34,6 +34,10 @@ const DESKTOP_RULES: Rule[] = [
   { re: /^\/settings\/?$/, to: () => "/settings" },
   { re: /^\/profile\/?$/, to: () => "/profile" },
   { re: /^\/notifications\/?$/, to: () => "/notifications" },
+  // Album link notices (album_link_comment / album_link_hearts): desktop's
+  // AlbumPage reads ?activity=<linkId> and opens Link activity on that link.
+  { re: /^\/album\/([^/?#]+)\?activity=([A-Za-z0-9_-]+)$/, to: (m) => `/album/${m[1]}?activity=${m[2]}` },
+  { re: /^\/album\/([^/?#]+)\/?$/, to: (m) => `/album/${m[1]}` },
 ];
 
 /**

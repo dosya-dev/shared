@@ -47,4 +47,11 @@ describe("desktop", () => {
   it("does not mistake a nested path for a file id", () => {
     expect(mapActionPath("/files/a/b", "desktop")).toBeNull();
   });
+
+  it("opens an album, and Link activity on the link an album link notice names", () => {
+    expect(mapActionPath("/album/alb_1?activity=sh_2", "desktop")).toBe("/album/alb_1?activity=sh_2");
+    expect(mapActionPath("/album/alb_1", "desktop")).toBe("/album/alb_1");
+    expect(mapActionPath("/album/alb_1?activity=", "desktop")).toBeNull();
+    expect(mapActionPath("/album/alb_1/x", "desktop")).toBeNull();
+  });
 });

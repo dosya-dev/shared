@@ -44,6 +44,8 @@ export interface Workspace {
   album_enabled?: 0 | 1;
   /** 1 when an admin switched Album search on for this workspace (attached by GET /api/workspaces). */
   album_search_enabled?: 0 | 1;
+  /** 1 when an admin switched Album memories on for this workspace (attached by GET /api/workspaces). */
+  album_memories_enabled?: 0 | 1;
   /** Non-zero for an end-to-end encrypted workspace; Album never opens there. */
   e2ee_mode?: number;
   /**

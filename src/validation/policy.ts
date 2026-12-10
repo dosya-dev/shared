@@ -97,7 +97,7 @@ export const LIMITS = {
 export const SHARE_LOCK_MODES = ["none", "view_only", "full_lock"] as const;
 export type ShareLockMode = (typeof SHARE_LOCK_MODES)[number];
 
-export const API_KEY_SCOPES = ["full", "read", "upload"] as const;
+export const API_KEY_SCOPES = ["full", "read", "upload", "backup"] as const;
 export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
 
 export const API_KEY_SURFACES = ["webdav", "sftp", "s3", "api"] as const;

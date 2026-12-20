@@ -227,7 +227,7 @@ export function previewKindFor(name: string, mime?: string | null): PreviewKind 
     // A name that says nothing (no extension, or one no list knows) can still
     // carry a specific mime. Never let the mime override a known extension: a
     // .dng sniffed as image/x-adobe-dng must not reach the image viewer.
-    if (!(ext in FAMILY_BY_EXT)) {
+    if (!FAMILY_BY_EXT.has(ext)) {
         const m = bareMime(mime);
         if (DRAWABLE_IMAGE_MIMES.has(m)) return "image";
         if (m.startsWith("video/")) return "video";
@@ -257,10 +257,14 @@ export type ContentFamily =
     | "archive"
     | "other";
 
-const FAMILY_BY_EXT: Record<string, ContentFamily> = {};
+// A Map, not an object literal: a file named `x.constructor` or `x.__proto__`
+// must not find an Object.prototype member here. That handed callers a
+// function instead of a family, so a JPEG named that way skipped the share
+// metadata stripper (bounty report 2026-12-17, zizkingp).
+const FAMILY_BY_EXT = new Map<string, ContentFamily>();
 function claim(family: ContentFamily, ...sets: ReadonlySet<string>[]): void {
     for (const set of sets) {
-        for (const ext of set) if (!(ext in FAMILY_BY_EXT)) FAMILY_BY_EXT[ext] = family;
+        for (const ext of set) if (!FAMILY_BY_EXT.has(ext)) FAMILY_BY_EXT.set(ext, family);
     }
 }
 // Earlier claims win, so the order settles the overlaps: a .csv is a
@@ -283,7 +287,7 @@ claim("text", CONTACT_EXTS, CALENDAR_EXTS, TEXT_READABLE_EXTS);
  */
 export function contentFamilyFor(name: string, mime?: string | null): ContentFamily {
     const ext = extOf(name);
-    const byExt = FAMILY_BY_EXT[ext];
+    const byExt = FAMILY_BY_EXT.get(ext);
     if (byExt) return byExt;
     if (!ext && EXTENSIONLESS_TEXT_NAMES.has(name.toLowerCase())) return "text";
 

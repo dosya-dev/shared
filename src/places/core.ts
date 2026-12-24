@@ -16,6 +16,13 @@
  *   8. countries: JSON object code -> name, UTF-8
  *
  * Which town, when several are close (kept deliberately simple):
+ *   First the country: that of the nearest town within 25 km. Only towns of
+ *   that country are looked at below, so a photo in El Paso does not read as
+ *   Ciudad Juárez. A city of 1,000,000 people or more reaches well past its
+ *   centre: within 20 km it counts as 3 km nearer, and there the smallest towns
+ *   of the list (about 5,000 people or fewer) do not decide, so central Rome is
+ *   not in the Vatican. The list has no border lines: close to one, this is the
+ *   best guess, not a survey.
  *   0. If a city of 1,000,000 people or more lies within 20 km, the nearest
  *      such city wins (a photo in Üsküdar or a Bursa suburb reads as
  *      Istanbul or Bursa, not the district).
@@ -54,6 +61,10 @@ export const PREFER_LARGER_KM = 3;
 export const BIG_CITY_KM = 20;
 /** Applied at build time: bigCities holds these towns. */
 export const BIG_CITY_POPULATION = 1_000_000;
+/** How much nearer than its centre such a city counts when the country is decided. */
+const BIG_CITY_LEAD_KM = 3;
+/** The population tier of about 5,000 people: the smallest towns of the list. */
+const SMALLEST_TIER = 9;
 /** How far out a photo still gets its country when no town is near. */
 export const COUNTRY_RADIUS_KM = 150;
 
@@ -231,13 +242,19 @@ export function createPlaceIndex(c: CityColumns): PlaceIndex {
     for (let i = 0; i < n; i++) cellItems[fill[cells[i]]++] = i;
     const big = new Uint8Array(n);
     for (const i of c.bigCities) big[i] = 1;
+    // The two letters as one number, so a lookup compares numbers, not strings.
+    const country = new Uint16Array(n);
+    for (let i = 0; i < n; i++) country[i] = (c.countryCodes.charCodeAt(i * 2) << 8) | c.countryCodes.charCodeAt(i * 2 + 1);
     const names = c.names;
 
     /** Every town within `radiusKm`, as [townIndex, km] pairs. */
     function within(qLat: number, qLon: number, radiusKm: number): Array<[number, number]> {
         const dLat = radiusKm / 110.574;
-        const cosLat = Math.cos(Math.min(89.9, Math.abs(qLat)) * RAD);
-        const dLon = radiusKm / (111.32 * cosLat);
+        // A circle on the globe is widest a little nearer the pole than its
+        // centre, so its reach east and west is more than the radius along the
+        // parallel. Close to a pole it goes all the way round.
+        const reach = Math.sin(Math.min(Math.PI / 2, radiusKm / EARTH_KM)) / Math.cos(qLat * RAD);
+        const dLon = Math.abs(qLat) + dLat >= 90 || !(reach < 1) ? 180 : Math.asin(reach) / RAD + 1e-6;
         const latLo = latCellOf(qLat - dLat);
         const latHi = latCellOf(qLat + dLat);
         const lonCells: number[] = [];
@@ -271,27 +288,47 @@ export function createPlaceIndex(c: CityColumns): PlaceIndex {
     const countryCodeOf = (i: number): string => c.countryCodes.slice(i * 2, i * 2 + 2);
     const countryName = (cc: string): string => c.countries[cc] ?? cc;
 
+    /** The country the towns around a point put it in (header, "First the country"). */
+    function countryOf(near: Array<[number, number]>): number {
+        let nearest = -1;
+        let nearestKm = Infinity;
+        // The answer when a 1M+ city is in reach: with its lead, without the smallest towns.
+        let leading = -1;
+        let leadingKm = Infinity;
+        let bigInReach = false;
+        for (const [i, km] of near) {
+            const isBig = big[i] === 1 && km <= BIG_CITY_KM;
+            if (isBig) bigInReach = true;
+            if (km < nearestKm) { nearest = i; nearestKm = km; }
+            const d = isBig ? km - BIG_CITY_LEAD_KM : km;
+            if (d < leadingKm && (isBig || tierOf(i) > SMALLEST_TIER)) { leading = i; leadingKm = d; }
+        }
+        return country[bigInReach ? leading : nearest];
+    }
+
     function nearestTownIndex(qLat: number, qLon: number): number {
         if (!valid(qLat, qLon)) return -1;
         const near = within(qLat, qLon, TOWN_RADIUS_KM);
         if (near.length === 0) return -1;
+        // Every rule below looks at the towns of this country only.
+        const home = countryOf(near);
         let best = -1;
         let bestKm = Infinity;
         let bestTier = -1;
         // Rule 0: the nearest city of 1M+ within 20 km.
         for (const [i, km] of near) {
-            if (big[i] && km <= BIG_CITY_KM && km < bestKm) { best = i; bestKm = km; }
+            if (country[i] === home && big[i] && km <= BIG_CITY_KM && km < bestKm) { best = i; bestKm = km; }
         }
         if (best >= 0) return best;
         // Rule 1: the most populous town within 3 km (nearer on a tie).
         for (const [i, km] of near) {
-            if (km > PREFER_LARGER_KM) continue;
+            if (country[i] !== home || km > PREFER_LARGER_KM) continue;
             const t = tierOf(i);
             if (t > bestTier || (t === bestTier && km < bestKm)) { best = i; bestKm = km; bestTier = t; }
         }
         if (best < 0) {
             // Rule 2: the nearest within 25 km.
-            for (const [i, km] of near) if (km < bestKm) { best = i; bestKm = km; }
+            for (const [i, km] of near) if (country[i] === home && km < bestKm) { best = i; bestKm = km; }
         }
         return best;
     }

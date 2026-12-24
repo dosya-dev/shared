@@ -74,10 +74,26 @@ export const LIMITS = {
 
     /** A file name is one path segment. */
     FILE_NAME_MAX: 255,
-    /** A folder name is one path segment, and segments become directories. */
-    FOLDER_NAME_MAX: 100,
-    /** `POST /api/folders` accepts a slash-joined path and splits it. */
-    FOLDER_PATH_MAX: 500,
+    /**
+     * A folder name is one path segment too, and segments become directories.
+     * It holds as much as a file name, because a client that mirrors a tree
+     * sends the names it finds on a disk, and those go up to 255 on Windows,
+     * macOS and Linux. A name we refuse costs it everything below that folder.
+     * Counted in UTF-16 units, as Windows and macOS count it.
+     */
+    FOLDER_NAME_MAX: 255,
+    /**
+     * `POST /api/folders` accepts a slash-joined path and splits it. As long
+     * as Linux lets a whole path be: 16 names of the full length fit into it.
+     */
+    FOLDER_PATH_MAX: 4096,
+    /**
+     * And how many folders that path may name. Each of them costs the server a
+     * write in the same request, so this is what bounds the work, not the
+     * characters. 250 is what the 500 characters a path used to have could
+     * hold at most, so no path that was ever accepted is refused.
+     */
+    FOLDER_PATH_MAX_FOLDERS: 250,
 
     SHARE_PASSWORD_MIN: 8,
     /** Hard ceiling. A workspace's own `share_max_expiry_days` CLAMPS below this. */
@@ -408,7 +424,7 @@ export function validateFileName(name: string): string | null {
     return null;
 }
 
-/** `PUT /api/folders/:id/rename` - one segment, capped tighter than a file. */
+/** `PUT /api/folders/:id/rename` - one segment, as long as a file name may be. */
 export function validateFolderName(name: string): string | null {
     const trimmed = name.trim();
     if (trimmed.length < 1) return "Name is required";
@@ -432,7 +448,7 @@ const FOLDER_PATH_SEPARATORS = /[\/\\]/;
 
 /**
  * `POST /api/folders`, which takes a path and creates the missing segments.
- * Mirrors that route's order exactly: whole-path cap, then split, then
+ * Mirrors that route's order exactly: whole-path caps, then split, then
  * per-segment length, then per-segment character policy.
  */
 export function validateFolderPath(path: string): string | null {
@@ -451,7 +467,7 @@ export function validateFolderPath(path: string): string | null {
 /**
  * The whole-path checks only, without the per-segment pass.
  *
- * Split out because `POST /api/folders` runs these two BEFORE its membership,
+ * Split out because `POST /api/folders` runs these BEFORE its membership,
  * permission and anchor checks and the per-segment pass afterwards, so it cannot
  * call `validateFolderPath` in one go without changing which error a caller sees
  * first. Clients have no such interleaving and should call `validateFolderPath`.
@@ -461,6 +477,9 @@ export function validateFolderPathShape(path: string): string | null {
     if (raw.length < 1) return "Folder name is required";
     if (raw.length > LIMITS.FOLDER_PATH_MAX) {
         return `Path too long (max ${LIMITS.FOLDER_PATH_MAX} chars)`;
+    }
+    if (splitFolderPath(raw).length > LIMITS.FOLDER_PATH_MAX_FOLDERS) {
+        return `Path has too many folders (max ${LIMITS.FOLDER_PATH_MAX_FOLDERS})`;
     }
     return null;
 }
@@ -510,17 +529,43 @@ export interface UploadLimits {
 /** Bytes in a gigabyte, matching src/lib/constants.ts. */
 const GB_BYTES = 1_073_741_824;
 
-/** The extension the upload gate derives, so the client derives the same one. */
-export function extensionOf(fileName: string): string {
-    return fileName.includes(".")
-        ? `.${(fileName.split(".").pop() ?? "").toLowerCase()}`
-        : "";
+/** Invisible characters and line breaks, wherever they stand in a text. */
+const UNSEEN = new RegExp(`${INVISIBLE_CHARS.source}|[\\u2028\\u2029]`, "g");
+
+/**
+ * A name as it can read once the file is saved: Windows drops the dots and
+ * spaces at the end, and browsers leave out characters nobody can see.
+ */
+function asSaved(name: string): string {
+    const seen = name.replace(UNSEEN, "");
+    let end = seen.length;
+    while (end > 0 && (seen[end - 1] === "." || seen[end - 1].trim() === "")) end--;
+    return seen.slice(0, end);
 }
 
-function parseExtList(raw: string | null | undefined): string[] | null {
-    if (!raw) return null;
-    const list = raw.split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
-    return list.length ? list : null;
+/**
+ * The extension the upload gate judges, so the client judges the same one.
+ * Names are stored exactly as they were sent, so it is read off the name the
+ * file ends up with on a computer: "Setup.exe." is a program on Windows.
+ */
+export function extensionOf(fileName: string): string {
+    const name = asSaved(fileName);
+    const dot = name.lastIndexOf(".");
+    return dot < 0 ? "" : name.slice(dot).toLowerCase();
+}
+
+/**
+ * A stored extension list as the endings it names. The setting is free text:
+ * `exe`, `.exe` and ` .EXE ` are one rule, and a list of nothing but commas
+ * and spaces is no list at all.
+ */
+export function extensionList(raw: string | null | undefined): string[] {
+    if (!raw) return [];
+    return raw
+        .split(",")
+        .map((e) => asSaved(e).trim().toLowerCase().replace(/^\.+/, ""))
+        .filter(Boolean)
+        .map((e) => `.${e}`);
 }
 
 /**
@@ -538,12 +583,11 @@ export function checkUploadFile(
         return `File exceeds the ${limits.max_file_size_gb} GB size limit for this workspace`;
     }
     const ext = extensionOf(file.name);
-    const allowed = parseExtList(limits.allowed_extensions);
-    if (allowed && !allowed.includes(ext)) {
+    const allowed = extensionList(limits.allowed_extensions);
+    if (allowed.length > 0 && !allowed.includes(ext)) {
         return `File type ${ext || "(no extension)"} is not in the allowed list for this workspace`;
     }
-    const blocked = parseExtList(limits.blocked_extensions);
-    if (blocked && blocked.includes(ext)) {
+    if (extensionList(limits.blocked_extensions).includes(ext)) {
         return `File type ${ext} is not allowed in this workspace`;
     }
     return null;
@@ -622,21 +666,22 @@ export function visiblePasswordLength(password: string): number {
 /**
  * The rule `lib/share/create.ts` applies, in its order. An empty password is
  * legal unless full_lock or the workspace demands one; a non-empty password has
- * a floor.
+ * a floor. Pass what was typed, not what trimming leaves of it: whoever typed
+ * spaces believes a password is set, and reading them as none opens the link.
  */
 export function validateSharePassword(
     password: string | null | undefined,
     ctx: SharePasswordContext = {},
 ): string | null {
-    const raw = (password ?? "").trim();
-    const visible = visiblePasswordLength(raw);
+    const typed = password ?? "";
+    const visible = visiblePasswordLength(typed);
     if (ctx.lockMode === "full_lock" && visible === 0) {
         return "Full lock mode requires a password";
     }
     if (ctx.forceSharePassword && visible === 0) {
         return "This workspace requires a password on all share links";
     }
-    if (raw.length > 0 && visible < LIMITS.SHARE_PASSWORD_MIN) {
+    if (typed.length > 0 && visible < LIMITS.SHARE_PASSWORD_MIN) {
         return `Password must be at least ${LIMITS.SHARE_PASSWORD_MIN} characters`;
     }
     return null;

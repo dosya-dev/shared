@@ -233,6 +233,34 @@ describe("mergeAlbumCopies", () => {
     expect(m.cover).toBeNull();
   });
 
+  it("a caption that was removed does not come back from an older copy", () => {
+    const day = "2026-07-12";
+    const start = applyAlbumOp(base(), { type: "caption", day, text: "Secret" }, 2000);
+    const gone = applyAlbumOp(start, { type: "caption", day, text: "" }, 3000);
+    expect(expectCommutative([start, gone]).captions).toEqual({});
+    // Nor from a copy that was changed later in another way, and not after it was saved.
+    const renamed = applyAlbumOp(start, { type: "rename", title: "New" }, 4000);
+    const m = expectCommutative([gone, renamed]);
+    expect(m.title).toBe("New");
+    expect(m.captions).toEqual({});
+    expect(expectCommutative([parseAlbum(encodeAlbum(m))!, start]).captions).toEqual({});
+    // Nor from a file written before removals were kept.
+    const { caption_at: _none, ...older } = renamed;
+    expect(expectCommutative([gone, older]).captions).toEqual({});
+    // Written again after that, it is there.
+    const again = applyAlbumOp(m, { type: "caption", day, text: "Public" }, 5000);
+    expect(expectCommutative([again, gone, start]).captions).toEqual({ [day]: "Public" });
+  });
+
+  it("files without caption times stay as they are, and a bad list of times does not cost the album", () => {
+    const a = base();
+    expect(new TextDecoder().decode(encodeAlbum(a))).not.toContain("caption_at");
+    const raw = { ...a, captions: { "2026-07-12": "x" }, caption_at: { "2026-07-12": "soon", nonsense: 4 } };
+    const back = parseAlbum(utf8Encode(JSON.stringify(raw)))!;
+    expect(back.captions).toEqual({ "2026-07-12": "x" });
+    expect(back.caption_at).toBeUndefined();
+  });
+
   it("an equal updated_at is broken by the encoded bytes, deterministically", () => {
     const a = applyAlbumOp(base(), { type: "rename", title: "Alpha" }, 2000);
     const b = applyAlbumOp(base(), { type: "rename", title: "Beta" }, 2000);
@@ -310,6 +338,19 @@ describe("shards", () => {
       expect(m.entries[2]!.taken_at).toBe(9);
     }
     expect(() => mergeShardCopies([a, { ...b, shard: 4 }])).toThrow();
+  });
+
+  it("merge keeps the newest version of a photo, whatever thumbnail an older one has", () => {
+    const old = entry({ ref: "a", at: 1000, thumb: "0/f1-a.webp", taken_at: 900 });
+    const now = entry({ ref: "b", at: 2000, thumb: null, taken_at: 100 });
+    const shard = (e: PhotoIndexEntry) => ({ v: 1 as const, shard: 0, entries: [e] });
+    // Written by an app that does not note the time yet: same version as `now`, with its thumbnail.
+    const same = entry({ ref: "b", thumb: "0/f1-b.webp", taken_at: 100 });
+    for (const order of permutations([old, now])) expect(mergeShardCopies(order.map(shard)).entries).toEqual([now]);
+    for (const order of permutations([old, now, same])) {
+      expect(mergeShardCopies(order.map(shard)).entries).toEqual([{ ...same, at: 2000 }]);
+    }
+    expect(parseShard(encodeShard(shard(now)))!.entries).toEqual([now]);
   });
 
   it("round-trips, drops malformed entries and bad coordinates", () => {

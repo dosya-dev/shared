@@ -107,6 +107,10 @@ export const CATEGORY_ACTION_NAMES: Record<string, string[]> = Object.fromEntrie
   Object.entries(CATEGORY_ACTIONS).map(([category, options]) => [category, options.map((o) => o.value)]),
 );
 
+/** Names come from links and saved filters, so "constructor" is one like any other. */
+const own = <T>(table: Record<string, T>, key: string): T | undefined =>
+  Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined;
+
 /**
  * The actions worth offering given the categories already chosen. With nothing
  * chosen every action is offered - the filter has to be usable on its own.
@@ -116,7 +120,7 @@ export const CATEGORY_ACTION_NAMES: Record<string, string[]> = Object.fromEntrie
 export function actionsForCategories(categories: Iterable<string>): ActivityOption[] {
   const chosen: string[] = [];
   for (const c of categories) {
-    if (CATEGORY_ACTIONS[c]) chosen.push(c);
+    if (own(CATEGORY_ACTIONS, c)) chosen.push(c);
   }
   if (chosen.length === 0) {
     const all: ActivityOption[] = [];
@@ -178,7 +182,7 @@ export const ACTION_LABELS: Record<string, string> = {
  * sentence rather than disappear.
  */
 export function actionPhrase(action: string): string {
-  const known = ACTION_LABELS[action];
+  const known = own(ACTION_LABELS, action);
   if (known) return known;
   return (action || "").replace(/_/g, " ");
 }

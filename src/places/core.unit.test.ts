@@ -103,6 +103,19 @@ describe("createPlaceIndex", () => {
         expect(idx.countryAt(0, 0)).toBeNull();
     });
 
+    it("finds a place at the edge of the distance, where the circle is widest", () => {
+        const one = (lat: number, lon: number) => createPlaceIndex({
+            ...fixture(), count: 1, coords: Int32Array.from([Math.round(lat * 1e4), Math.round(lon * 1e4)]),
+            popTiers: "4", countryCodes: "NO", names: ["Edge"], bigCities: [],
+        } as CityColumns);
+        // 149.9 km away, a little north of the parallel, and just past a whole degree.
+        expect(haversineKm(60, 0.304, 60.0275, 3.0005)).toBeLessThan(150);
+        expect(one(60.0275, 3.0005).countryAt(60, 0.304)?.countryCode).toBe("NO");
+        // Across the pole.
+        expect(one(89.7, 179.5).countryAt(89.7, 0)?.countryCode).toBe("NO");
+        expect(one(-89.5, 100).countryAt(-89.5, -80)?.countryCode).toBe("NO");
+    });
+
     it("ignores impossible coordinates", () => {
         expect(idx.nearestPlace(Number.NaN, 0)).toBeNull();
         expect(idx.nearestPlace(91, 0)).toBeNull();
@@ -123,6 +136,87 @@ describe("createPlaceIndex", () => {
         const d = haversineKm(41.0082, 28.9784, 39.9334, 32.8597);
         expect(d).toBeGreaterThan(340);
         expect(d).toBeLessThan(360);
+    });
+});
+
+/**
+ * A border along the 20th degree of longitude, AA to the west and BB to the
+ * east (0.01 degrees are about 1.1 km):
+ *   0 Metropolis   (BB)   0, 20.08  a 1M+ city
+ *   1 Riverside    (AA)   0, 19.95  a town 14 km west of it
+ *   2 Enclave      (CC)   0, 20.10  a tiny state inside Metropolis
+ *   3 Greatbridge  (BB)  10, 20.01  larger than its twin town
+ *   4 Littlebridge (AA)  10, 19.99  2.2 km west of it
+ *   5 Hamlet       (AA) -10, 19.95  a few hundred people
+ *   6 Market       (BB) -10, 20.05  11 km east of it
+ */
+function borderFixture(): CityColumns {
+    return {
+        count: 7,
+        names: ["Metropolis", "Riverside", "Enclave", "Greatbridge", "Littlebridge", "Hamlet", "Market"],
+        coords: Int32Array.from([
+            0, 200800, 0, 199500, 0, 201000, 100000, 200100, 100000, 199900, -100000, 199500, -100000, 200500,
+        ]),
+        countryCodes: "BBAACCBBAAAABB",
+        popTiers: tier(44) + tier(20) + tier(0) + tier(26) + tier(18) + tier(0) + tier(18),
+        bigCities: [0],
+        countries: { AA: "Aland", BB: "Bland", CC: "Cland" },
+    };
+}
+
+describe("createPlaceIndex near a border", () => {
+    const idx = createPlaceIndex(decodeCitiesBin(encodeCitiesBin(borderFixture())));
+    const at = (lat: number, lon: number) => idx.nearestPlace(lat, lon)?.name;
+
+    it("a photo in a town is not in the 1M+ city across the border", () => {
+        expect(idx.nearestPlace(0, 19.95)).toEqual({ name: "Riverside", countryCode: "AA", country: "Aland" });
+        expect(at(0, 19.99)).toBe("Riverside");
+    });
+
+    it("the 1M+ city reaches further than its centre: the suburb facing the border is still its own", () => {
+        // 6.7 km from Riverside's centre, 7.8 km from Metropolis's.
+        expect(at(0, 20.01)).toBe("Metropolis");
+    });
+
+    it("a tiny state inside a 1M+ city does not take the city's photos", () => {
+        expect(at(0, 20.1)).toBe("Metropolis");
+        expect(at(0, 20.12)).toBe("Metropolis");
+    });
+
+    it("the smaller of two twin towns keeps its photos, and so does the larger", () => {
+        expect(at(10, 19.99)).toBe("Littlebridge");
+        expect(at(10, 19.998)).toBe("Littlebridge");
+        expect(at(10, 20.002)).toBe("Greatbridge");
+        expect(at(10, 20.01)).toBe("Greatbridge");
+    });
+
+    it("a hamlet far from any 1M+ city keeps its photos although the next town is abroad", () => {
+        expect(at(-10, 19.95)).toBe("Hamlet");
+        expect(at(-10, 19.97)).toBe("Hamlet");
+        expect(at(-10, 20.04)).toBe("Market");
+    });
+
+    it("the town is picked inside the country by the same rules as before", () => {
+        const c = borderFixture();
+        // Two more towns on the AA side of the bridge: Oldbridge is larger than
+        // Littlebridge, and Farbridge larger still but more than 3 km away.
+        const more: CityColumns = {
+            ...c,
+            count: 9,
+            names: [...c.names, "Oldbridge", "Farbridge"],
+            coords: Int32Array.from([...c.coords, 100000, 199750, 100000, 199500]),
+            countryCodes: `${c.countryCodes}AAAA`,
+            popTiers: c.popTiers + tier(22) + tier(25),
+        };
+        const wide = createPlaceIndex(more);
+        expect(wide.nearestPlace(10, 19.99)?.name).toBe("Oldbridge");
+        expect(wide.nearestPlace(10, 20.01)?.name).toBe("Greatbridge");
+    });
+
+    it("a 1M+ city that the list gives no size is never skipped", () => {
+        const c = borderFixture();
+        const odd = createPlaceIndex({ ...c, popTiers: tier(0) + c.popTiers.slice(1) });
+        expect(odd.nearestPlace(0, 20.08)?.name).toBe("Metropolis");
     });
 });
 

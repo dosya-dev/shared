@@ -47,6 +47,8 @@ const RULES: Rule[] = [
 
   // Files and folders
   rule('POST', '/api/upload/init', 'upload_start'),
+  // A small file goes up in this one request, without an init before it.
+  rule('PUT', '/api/upload/file', 'upload_start'),
   rule('POST', '/api/files/batch-delete', 'file_delete', { batch: true }),
   rule('POST', '/api/files/download-archive', 'file_download', { kind: 'archive' }),
   rule('POST', `/api/files/${ID}/move`, 'file_move'),
@@ -240,25 +242,40 @@ export const RELAY_PARAM_KEYS: ReadonlySet<string> = new Set([
   ...DIRECT_EVENTS.flatMap((e) => e.params),
 ]);
 
-/** A category, a band or a route template: short, and no room for a sentence, an address or a file name with spaces. */
-const RELAY_VALUE = /^[A-Za-z0-9_.:/-]{1,64}$/;
+/** What each event may carry: a parameter of one is not one of another. True where it is yes or no. */
+const RELAY_EVENT_PARAMS: ReadonlyMap<string, ReadonlyMap<string, boolean>> = (() => {
+  const byEvent = new Map<string, Map<string, boolean>>();
+  const allow = (name: string, key: string, flag: boolean) => {
+    const params = byEvent.get(name) ?? new Map<string, boolean>();
+    byEvent.set(name, params.set(key, flag));
+  };
+  for (const { event } of RULES) for (const [key, value] of Object.entries(event.params ?? {})) allow(event.name, key, typeof value === 'boolean');
+  for (const event of DIRECT_EVENTS) for (const key of event.params) allow(event.name, key, false);
+  return byEvent;
+})();
+
+/** A category or a band: one short word. No dot, so no file name, and not a bare number. */
+const RELAY_CATEGORY = /^(?!\d+$)[A-Za-z0-9_-]{1,40}$/;
+/** A route template, as sanitizeAppPath and screenFromSegments write it. */
+const RELAY_SCREEN = /^\/[A-Za-z0-9_:/-]{0,63}$/;
 
 /**
  * What the relay will forward of one event, or null when its name is not in
- * the catalogue. Parameters outside the catalogue, the relay's own
- * parameters, and values that are not short category-like strings, finite
- * numbers or booleans are left out rather than refused, so one bad parameter
- * does not lose the event.
+ * the catalogue. Parameters the catalogue does not give this event, the
+ * relay's own parameters, and values that are not a category (or, where the
+ * catalogue says so, a yes or no) are left out rather than refused, so one bad
+ * parameter does not lose the event.
  */
 export function cleanRelayEvent(name: unknown, params: unknown): ActivityEvent | null {
   if (typeof name !== 'string' || !RELAY_EVENT_NAMES.has(name)) return null;
   const out: Record<string, string | number | boolean> = {};
   if (params && typeof params === 'object' && !Array.isArray(params)) {
     for (const [key, value] of Object.entries(params as Record<string, unknown>)) {
-      if (!RELAY_PARAM_KEYS.has(key) || RELAY_OWNED_PARAMS.includes(key)) continue;
-      if (typeof value === 'boolean') out[key] = value;
-      else if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
-      else if (typeof value === 'string' && RELAY_VALUE.test(value)) out[key] = value;
+      const flag = RELAY_EVENT_PARAMS.get(name)?.get(key);
+      if (flag === undefined || RELAY_OWNED_PARAMS.includes(key)) continue;
+      if (flag ? typeof value === 'boolean' : typeof value === 'string' && (key === 'screen' ? RELAY_SCREEN : RELAY_CATEGORY).test(value)) {
+        out[key] = value as string | boolean;
+      }
     }
   }
   return Object.keys(out).length ? { name, params: out } : { name };

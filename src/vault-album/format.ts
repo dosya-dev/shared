@@ -70,6 +70,12 @@ export interface VaultAlbum {
   added_at: number[];
   /** 'YYYY-MM-DD' (UTC day of taken_at) -> text */
   captions: Record<string, string>;
+  /**
+   * 'YYYY-MM-DD' -> ms: when that day's caption was last written or taken away.
+   * A day in here without a caption had one that was removed, which is what
+   * keeps an older copy from bringing it back. Absent in files of before.
+   */
+  caption_at?: Record<string, number>;
   /** tombstones: fileId -> ms */
   removed: Record<string, number>;
 }
@@ -121,12 +127,29 @@ function parsedTitle(raw: string): string {
   return title.length === 0 ? "Album" : title;
 }
 
+function copyTimes(from: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const k of Object.keys(from)) put(out, k, from[k]!);
+  return out;
+}
+
+/** Times of captions that are there, and of the newest `MAX_TOMBSTONES` that were removed; undefined when there are none. */
+function trimCaptionTimes(times: Record<string, number>, captions: Record<string, string>): Record<string, number> | undefined {
+  const live: Record<string, number> = {};
+  const gone: Record<string, number> = {};
+  for (const k of Object.keys(times)) put(has(captions, k) ? live : gone, k, times[k]!);
+  const out = { ...live, ...trimTombstones(gone) };
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function cloneAlbum(a: VaultAlbum): VaultAlbum {
   const captions: Record<string, string> = {};
   for (const k of Object.keys(a.captions)) put(captions, k, a.captions[k]!);
   const removed: Record<string, number> = {};
   for (const k of Object.keys(a.removed)) put(removed, k, a.removed[k]!);
-  return { ...a, items: a.items.slice(), added_at: a.added_at.slice(), captions, removed };
+  const next: VaultAlbum = { ...a, items: a.items.slice(), added_at: a.added_at.slice(), captions, removed };
+  if (a.caption_at) next.caption_at = copyTimes(a.caption_at);
+  return next;
 }
 
 /** Keep the newest `MAX_TOMBSTONES` (ties: smaller id first, so it stays deterministic). */
@@ -214,6 +237,7 @@ export function applyAlbumOp(a: VaultAlbum, op: AlbumOp, now: number): VaultAlbu
       if (op.text.length > CAPTION_MAX) throw new RangeError(`a caption is at most ${CAPTION_MAX} characters`);
       if (op.text.length === 0) delete next.captions[op.day];
       else put(next.captions, op.day, op.text);
+      next.caption_at = trimCaptionTimes({ ...next.caption_at, [op.day]: at }, next.captions);
       break;
     }
     default:
@@ -277,11 +301,22 @@ export function mergeAlbumCopies(copies: VaultAlbum[]): VaultAlbum {
   for (const k of Object.keys(removed)) if (kept.has(k)) delete removed[k];
 
   const captions: Record<string, string> = {};
-  // Oldest first, so a newer copy overwrites on a clash.
+  const captionAt: Record<string, number> = {};
+  // Each day goes to the copy that wrote or removed its caption last. Oldest
+  // first, so the newer copy wins a tie, as between files without these times.
   for (let i = ordered.length - 1; i >= 0; i--) {
     const c = ordered[i]!;
-    for (const k of Object.keys(c.captions)) put(captions, k, c.captions[k]!);
+    const times = c.caption_at ?? {};
+    for (const k of new Set([...Object.keys(c.captions), ...Object.keys(times)])) {
+      const t = has(times, k) ? times[k]! : 0;
+      if (has(captionAt, k) && t < captionAt[k]!) continue;
+      put(captionAt, k, t);
+      if (has(c.captions, k)) put(captions, k, c.captions[k]!);
+      else delete captions[k];
+    }
   }
+  for (const k of Object.keys(captionAt)) if (captionAt[k] === 0) delete captionAt[k];
+  const caption_at = trimCaptionTimes(captionAt, captions);
 
   const cover = winner.cover !== null && kept.has(winner.cover) ? winner.cover : null;
   return {
@@ -296,6 +331,7 @@ export function mergeAlbumCopies(copies: VaultAlbum[]): VaultAlbum {
     items,
     added_at: items.map((item) => addedAt.get(item)!),
     captions,
+    ...(caption_at ? { caption_at } : {}),
     removed: trimTombstones(removed),
   };
 }
@@ -361,6 +397,12 @@ export function parseAlbum(bytes: Uint8Array): VaultAlbum | null {
   for (const k of Object.keys(raw.captions)) put(captions, k, raw.captions[k] as string);
   const removed: Record<string, number> = {};
   for (const k of Object.keys(raw.removed)) put(removed, k, raw.removed[k] as number);
+  // Optional, and never a reason to refuse the album.
+  const times: Record<string, number> = {};
+  if (typeof raw.caption_at === "object" && raw.caption_at !== null && !Array.isArray(raw.caption_at)) {
+    for (const [k, t] of Object.entries(raw.caption_at)) if (DAY_RE.test(k) && finite(t)) put(times, k, t);
+  }
+  const caption_at = trimCaptionTimes(times, captions);
   return {
     v: 2,
     id: raw.id,
@@ -373,6 +415,7 @@ export function parseAlbum(bytes: Uint8Array): VaultAlbum | null {
     items,
     added_at,
     captions,
+    ...(caption_at ? { caption_at } : {}),
     removed,
   };
 }
@@ -392,6 +435,7 @@ function encodeRaw(a: VaultAlbum): Uint8Array {
       items: a.items,
       added_at: a.added_at,
       captions: a.captions,
+      caption_at: a.caption_at, // left out of the file when there is none
       removed: a.removed,
     }),
   );
@@ -413,6 +457,8 @@ export interface PhotoIndexEntry {
   folderId: string;
   /** first 16 hex of the entry's contentRef */
   ref: string;
+  /** ms; when that version of the photo was uploaded. Absent in entries of before. */
+  at?: number;
   /** unix s; EXIF wall clock as UTC, else upload time */
   taken_at: number;
   lat?: number;
@@ -457,6 +503,7 @@ function parseEntry(raw: unknown): PhotoIndexEntry | null {
     kind: "image",
     thumb: r.thumb as string | null,
   };
+  if (finite(r.at) && r.at > 0) e.at = r.at;
   if (validCoords(r.lat, r.lng)) {
     e.lat = r.lat as number;
     e.lng = r.lng as number;
@@ -481,6 +528,7 @@ export function parseShard(bytes: Uint8Array): PhotoIndexShard | null {
 
 function encodeEntry(e: PhotoIndexEntry): Record<string, unknown> {
   const o: Record<string, unknown> = { fileId: e.fileId, folderId: e.folderId, ref: e.ref, taken_at: e.taken_at };
+  if (e.at !== undefined) o.at = e.at;
   if (e.lat !== undefined && e.lng !== undefined) {
     o.lat = e.lat;
     o.lng = e.lng;
@@ -496,18 +544,38 @@ export function encodeShard(s: PhotoIndexShard): Uint8Array {
   return utf8Encode(JSON.stringify({ v: 1, shard: s.shard, entries: s.entries.map(encodeEntry) }));
 }
 
-/**
- * Of two entries for one fileId, the one to keep: a thumbnail beats none, then
- * the later `taken_at`, then the smaller `ref`, then the smaller encoding (so
- * the choice never depends on input order).
- */
-export function preferIndexEntry(a: PhotoIndexEntry, b: PhotoIndexEntry): PhotoIndexEntry {
+/** Of two entries for one version of a photo: a thumbnail beats none, then the later `taken_at`, then the smaller encoding. */
+function preferSameVersion(a: PhotoIndexEntry, b: PhotoIndexEntry): PhotoIndexEntry {
   if ((a.thumb !== null) !== (b.thumb !== null)) return a.thumb !== null ? a : b;
   if (a.taken_at !== b.taken_at) return a.taken_at > b.taken_at ? a : b;
-  if (a.ref !== b.ref) return a.ref < b.ref ? a : b;
-  const ja = JSON.stringify(encodeEntry(a));
-  const jb = JSON.stringify(encodeEntry(b));
-  return ja <= jb ? a : b;
+  return JSON.stringify(encodeEntry(a)) <= JSON.stringify(encodeEntry(b)) ? a : b;
+}
+
+/**
+ * One entry per fileId, in the order the ids first come. The newest version of
+ * the photo is the one to keep: the picture of an old one shows what is no
+ * longer there. Versions are told apart by `ref` and ordered by `at`; where no
+ * entry says when, the old rule stands (a thumbnail, the later `taken_at`, the
+ * smaller `ref`). The choice never depends on the order of the input.
+ */
+export function mergeIndexEntries(entries: Iterable<PhotoIndexEntry>): PhotoIndexEntry[] {
+  const byId = new Map<string, Map<string, { best: PhotoIndexEntry; at: number }>>();
+  for (const e of entries) {
+    let versions = byId.get(e.fileId);
+    if (!versions) byId.set(e.fileId, (versions = new Map()));
+    const prev = versions.get(e.ref);
+    versions.set(e.ref, prev ? { best: preferSameVersion(prev.best, e), at: Math.max(prev.at, e.at ?? 0) } : { best: e, at: e.at ?? 0 });
+  }
+  return [...byId.values()].map((versions) => {
+    const { best, at } = [...versions.values()].reduce((a, b) => {
+      if (a.at !== b.at) return a.at > b.at ? a : b;
+      if ((a.best.thumb !== null) !== (b.best.thumb !== null)) return a.best.thumb !== null ? a : b;
+      if (a.best.taken_at !== b.best.taken_at) return a.best.taken_at > b.best.taken_at ? a : b;
+      return a.best.ref < b.best.ref ? a : b;
+    });
+    // An entry without its time learns it from another one of the same version.
+    return at > 0 && best.at !== at ? { ...best, at } : best;
+  });
 }
 
 /** Union by fileId, sorted by fileId. Every copy must carry the same `shard`. */
@@ -515,14 +583,7 @@ export function mergeShardCopies(copies: PhotoIndexShard[]): PhotoIndexShard {
   if (copies.length === 0) throw new Error("mergeShardCopies: no copies");
   const shard = copies[0]!.shard;
   if (copies.some((c) => c.shard !== shard)) throw new Error("mergeShardCopies: copies of different shards");
-  const byId = new Map<string, PhotoIndexEntry>();
-  for (const c of copies) {
-    for (const e of c.entries) {
-      const prev = byId.get(e.fileId);
-      byId.set(e.fileId, prev ? preferIndexEntry(prev, e) : e);
-    }
-  }
-  const entries = [...byId.values()].sort((x, y) => (x.fileId < y.fileId ? -1 : x.fileId > y.fileId ? 1 : 0));
+  const entries = mergeIndexEntries(copies.flatMap((c) => c.entries)).sort((x, y) => (x.fileId < y.fileId ? -1 : x.fileId > y.fileId ? 1 : 0));
   return { v: 1, shard, entries };
 }
 

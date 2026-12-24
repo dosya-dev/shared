@@ -38,7 +38,7 @@ import {
   parseShard,
   parseThumbRef,
   parseThumbShard,
-  preferIndexEntry,
+  mergeIndexEntries,
   shardFileName,
   thumbKey,
   thumbKeyFileId,
@@ -355,16 +355,13 @@ export function createVaultAlbumStore(ops: VaultFileOps, deps: { now(): number; 
 
   async function readIndex(): Promise<PhotoIndexEntry[]> {
     const groups = await shardGroups();
-    const byId = new Map<string, PhotoIndexEntry>();
+    const all: PhotoIndexEntry[] = [];
     for (const n of [...groups.keys()].sort((a, b) => a - b)) {
       const g = groups.get(n)!;
       await heal(ALBUM_SYS_PHOTOS.id, g, encodeShard);
-      for (const e of g.merged.entries) {
-        const prev = byId.get(e.fileId);
-        byId.set(e.fileId, prev ? preferIndexEntry(prev, e) : e);
-      }
+      for (const e of g.merged.entries) all.push(e);
     }
-    return [...byId.values()];
+    return mergeIndexEntries(all);
   }
 
   /** Write every changed shard: existing ones through their copies, new ones as uploads. */
@@ -483,7 +480,8 @@ export function createVaultAlbumStore(ops: VaultFileOps, deps: { now(): number; 
 
   function thumbListing(maxAgeMs: number): Promise<VaultFolderEntry[]> {
     const now = Date.now();
-    if (thumbList && now - thumbList.at <= maxAgeMs) return thumbList.entries;
+    // `<`, so that 0 always asks again, also twice within one millisecond.
+    if (thumbList && now - thumbList.at < maxAgeMs) return thumbList.entries;
     const entries = ops.list(ALBUM_SYS_THUMBS.id).then((list) => list.filter((e) => e.kind === "file" && thumbShardNumberOf(e.name) !== null));
     const mine = { at: now, entries };
     thumbList = mine;

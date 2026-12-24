@@ -81,8 +81,10 @@ export interface DecodeOptions {
 export const DEFAULT_MAX_EDGE = 3072;
 /** Source images above this are refused rather than ground through for a minute. */
 export const MAX_SOURCE_PIXELS = 300_000_000;
-/** One decompressed strip or tile above this is refused: it would not fit a phone. */
-const MAX_BLOCK_BYTES = 256 * 1024 * 1024;
+/** The most a TIFF of that size unpacks to: eight samples of 16 bits a pixel. */
+const MAX_UNPACKED_BYTES = MAX_SOURCE_PIXELS * 16;
+/** A strip or tile is unpacked this much at a time, however big the file says it is. */
+const PIECE_BYTES = 256 * 1024;
 /** Longest edge any source may claim. Width alone sizes several buffers. */
 const MAX_DIMENSION = 1 << 17;
 /** The most a compressed preview inside an iWork file may expand to. */
@@ -181,7 +183,7 @@ export async function renderPreview(name: string, bytes: Uint8Array, opts: Decod
         // the RAW's own header instead, so apply that one here.
         if (decoded.orientation <= 1 || jpegHasExif(decoded.bytes)) return { blob, ...meta };
         const raster = await browserJpegDecoder(decoded.bytes);
-        return { blob: await rasterToBlob(downscaleRaster(raster, maxEdge), decoded.orientation), ...meta };
+        return { blob: await rasterToBlob(await downscaleRaster(raster, maxEdge), decoded.orientation), ...meta };
     }
     return { blob: await rasterToBlob(decoded.raster, decoded.orientation), ...meta };
 }
@@ -248,8 +250,8 @@ async function rasterToBlob(raster: Raster, orientation: number): Promise<Blob> 
 
 /**
  * Area-averages rows into a smaller image as they arrive, top to bottom. Only
- * one output row of sums is held besides the output itself, so the source is
- * never materialised.
+ * the output rows still being filled are held as sums besides the output
+ * itself, so the source is never materialised.
  */
 export class RowDownscaler {
     readonly width: number;
@@ -257,11 +259,19 @@ export class RowDownscaler {
     private readonly out: Uint8ClampedArray<ArrayBuffer>;
     private readonly colOf: Uint32Array;
     private readonly colCount: Uint32Array;
-    private readonly acc: Uint32Array;
-    private bandRows = 0;
-    private band = -1;
+    /** Sums of the `open` output rows from `first` on; row ty is at ty % open. */
+    private acc: Uint16Array | Uint32Array | Float32Array;
+    /** Set once a pixel lets something through: colours are then summed by how much of them shows. */
+    private seeThrough = false;
+    private readonly rowsIn: Uint32Array;
+    private readonly open: number;
+    private first = 0;
 
-    constructor(private readonly srcWidth: number, private readonly srcHeight: number, maxEdge: number) {
+    /**
+     * `tall`: how many source rows arrive in parts. A row of tiles comes one
+     * tile after the other, each with its own columns of all those rows.
+     */
+    constructor(private readonly srcWidth: number, private readonly srcHeight: number, maxEdge: number, tall = 1) {
         const scale = Math.min(1, maxEdge / Math.max(srcWidth, srcHeight));
         this.width = Math.max(1, Math.round(srcWidth * scale));
         this.height = Math.max(1, Math.round(srcHeight * scale));
@@ -273,53 +283,93 @@ export class RowDownscaler {
             this.colOf[x] = tx;
             this.colCount[tx] = this.colCount[tx]! + 1;
         }
-        this.acc = new Uint32Array(this.width * 4);
+        this.open = Math.min(this.height, Math.ceil((tall * this.height) / srcHeight) + 1);
+        // Half the memory where the sums fit, which they do for all but very long images.
+        const most = 255 * Math.ceil(srcWidth / this.width) * Math.ceil(srcHeight / this.height);
+        const sums = this.width * 4 * this.open;
+        this.acc = most <= 0xffff ? new Uint16Array(sums) : new Uint32Array(sums);
+        this.rowsIn = new Uint32Array(this.open);
     }
 
-    /** Add source row `y` (RGBA, srcWidth pixels starting at `offset`). */
-    push(y: number, rgba: Uint8Array | Uint8ClampedArray, offset = 0): void {
+    /** Add source row `y`, or `cols` pixels of it from column `x0` on (RGBA, starting at `offset`). */
+    push(y: number, rgba: Uint8Array | Uint8ClampedArray, offset = 0, x0 = 0, cols = this.srcWidth): void {
         const ty = Math.min(this.height - 1, Math.floor((y * this.height) / this.srcHeight));
-        if (ty !== this.band) {
-            this.flush();
-            this.band = ty;
+        while (ty >= this.first + this.open) this.flush();
+        const { colOf } = this;
+        const slot = ty % this.open;
+        const base = slot * this.width * 4;
+        if (!this.seeThrough) {
+            for (let i = offset + 3, end = offset + cols * 4; i < end; i += 4) {
+                if (rgba[i] === 255) continue;
+                // The sums so far are all of solid pixels, so they stay as they are.
+                this.seeThrough = true;
+                this.acc = Float32Array.from(this.acc);
+                break;
+            }
         }
-        const { acc, colOf } = this;
-        for (let x = 0, i = offset; x < this.srcWidth; x++, i += 4) {
-            const t = colOf[x]! * 4;
+        const { acc } = this;
+        if (this.seeThrough) {
+            // What cannot be seen has no colour to give: a clear pixel often
+            // still holds one, and it would show as a rim around the picture.
+            for (let x = x0, i = offset; x < x0 + cols; x++, i += 4) {
+                const a = rgba[i + 3]!;
+                if (a === 0) continue;
+                const t = base + colOf[x]! * 4;
+                const part = a / 255;
+                acc[t] += rgba[i]! * part;
+                acc[t + 1] += rgba[i + 1]! * part;
+                acc[t + 2] += rgba[i + 2]! * part;
+                acc[t + 3] += a;
+            }
+            if (x0 === 0) this.rowsIn[slot]!++;
+            return;
+        }
+        for (let x = x0, i = offset; x < x0 + cols; x++, i += 4) {
+            const t = base + colOf[x]! * 4;
             acc[t] += rgba[i]!;
             acc[t + 1] += rgba[i + 1]!;
             acc[t + 2] += rgba[i + 2]!;
             acc[t + 3] += rgba[i + 3]!;
         }
-        this.bandRows++;
+        if (x0 === 0) this.rowsIn[slot]!++;
     }
 
+    /** Write the oldest row of sums out, and make its place free. */
     private flush(): void {
-        if (this.band < 0 || this.bandRows === 0) return;
         const { acc, out, colCount } = this;
-        const base = this.band * this.width * 4;
+        const slot = this.first % this.open;
+        const from = slot * this.width * 4;
+        const base = this.first * this.width * 4;
+        const rows = this.rowsIn[slot]!;
         for (let tx = 0; tx < this.width; tx++) {
-            const n = colCount[tx]! * this.bandRows;
+            const n = colCount[tx]! * rows;
             const t = tx * 4;
-            out[base + t] = Math.round(acc[t]! / n);
-            out[base + t + 1] = Math.round(acc[t + 1]! / n);
-            out[base + t + 2] = Math.round(acc[t + 2]! / n);
-            out[base + t + 3] = Math.round(acc[t + 3]! / n);
+            // How many solid pixels the colours stand for.
+            const shown = this.seeThrough ? acc[from + t + 3]! / 255 || 1 : n;
+            out[base + t] = Math.round(acc[from + t]! / shown);
+            out[base + t + 1] = Math.round(acc[from + t + 1]! / shown);
+            out[base + t + 2] = Math.round(acc[from + t + 2]! / shown);
+            out[base + t + 3] = Math.round(acc[from + t + 3]! / n);
         }
-        acc.fill(0);
-        this.bandRows = 0;
+        acc.fill(0, from, from + this.width * 4);
+        this.rowsIn[slot] = 0;
+        this.first++;
     }
 
     finish(): Raster {
-        this.flush();
+        while (this.first < this.height) this.flush();
         return { width: this.width, height: this.height, data: this.out };
     }
 }
 
-function downscaleRaster(raster: Raster, maxEdge: number): Raster {
+async function downscaleRaster(raster: Raster, maxEdge: number): Promise<Raster> {
     if (Math.max(raster.width, raster.height) <= maxEdge) return raster;
     const scaler = new RowDownscaler(raster.width, raster.height, maxEdge);
-    for (let y = 0; y < raster.height; y++) scaler.push(y, raster.data, y * raster.width * 4);
+    const pause = makeYielder();
+    for (let y = 0; y < raster.height; y++) {
+        scaler.push(y, raster.data, y * raster.width * 4);
+        if ((y & 15) === 15) await pause();
+    }
     return scaler.finish();
 }
 
@@ -412,12 +462,18 @@ export function parseTiff(bytes: Uint8Array): ParsedTiff {
     const le = bytes[0] === 0x49;
     const ifds: Ifd[] = [];
     const seen = new Set<number>();
+    // Directories lie next to each other, so together they are never longer
+    // than the file. Stacked on the same bytes, a few kilobytes would be read,
+    // and kept, a thousand times.
+    let room = bytes.length;
 
     const readIfd = (offset: number, main: boolean, chain: number): number => {
         if (offset <= 0 || offset + 2 > bytes.length || seen.has(offset) || ifds.length >= 1024) return 0;
         seen.add(offset);
         const n = view.getUint16(offset, le);
         if (offset + 2 + n * 12 + 4 > bytes.length) throw damaged("TIFF");
+        room -= 2 + n * 12 + 4;
+        if (room < 0) return 0;
         const entries = new Map<number, IfdEntry>();
         for (let i = 0; i < n; i++) {
             const e = offset + 2 + i * 12;
@@ -464,20 +520,26 @@ export function parseTiff(bytes: Uint8Array): ParsedTiff {
 function ints(tiff: Pick<ParsedTiff, "view" | "le">, ifd: Ifd, tag: number, max = 16): number[] {
     const e = ifd.entries.get(tag);
     if (!e || e.count > max) return [];
-    const { view, le } = tiff;
     const out: number[] = new Array(e.count);
     for (let i = 0; i < e.count; i++) {
-        switch (e.type) {
-            case 1: case 7: out[i] = view.getUint8(e.at + i); break;
-            case 6: out[i] = view.getInt8(e.at + i); break;
-            case 3: out[i] = view.getUint16(e.at + i * 2, le); break;
-            case 8: out[i] = view.getInt16(e.at + i * 2, le); break;
-            case 4: case 13: out[i] = view.getUint32(e.at + i * 4, le); break;
-            case 9: out[i] = view.getInt32(e.at + i * 4, le); break;
-            default: return [];
-        }
+        const v = valueAt(tiff, e, i);
+        if (v === null) return [];
+        out[i] = v;
     }
     return out;
+}
+
+/** Value `i` of a tag, or null for a type that holds no whole numbers. */
+function valueAt({ view, le }: Pick<ParsedTiff, "view" | "le">, e: IfdEntry, i: number): number | null {
+    switch (e.type) {
+        case 1: case 7: return view.getUint8(e.at + i);
+        case 6: return view.getInt8(e.at + i);
+        case 3: return view.getUint16(e.at + i * 2, le);
+        case 8: return view.getInt16(e.at + i * 2, le);
+        case 4: case 13: return view.getUint32(e.at + i * 4, le);
+        case 9: return view.getInt32(e.at + i * 4, le);
+        default: return null;
+    }
 }
 
 function int(tiff: ParsedTiff, ifd: Ifd, tag: number, fallback: number): number {
@@ -497,8 +559,9 @@ interface Layout {
     tiled: boolean;
     blockW: number;
     blockH: number;
-    offsets: number[];
-    counts: number[];
+    /** The strip or tile table. It stays in the file: every directory can point at the same large one. */
+    offsets: IfdEntry;
+    counts: IfdEntry | undefined;
     colorMap: number[];
     alpha: boolean;
     jpegTables: Uint8Array | null;
@@ -552,9 +615,10 @@ function layoutOf(tiff: ParsedTiff, ifd: Ifd): Layout | string {
     // its size is known before reading it; a table of any other size is not
     // read at all.
     const blocks = (tiled ? Math.ceil(width / blockW) : 1) * Math.ceil(height / blockH) * (planar === 2 ? spp : 1);
-    const offsets = ints(tiff, ifd, tiled ? T.tileOffsets : T.stripOffsets, blocks);
-    const counts = ints(tiff, ifd, tiled ? T.tileByteCounts : T.stripByteCounts, blocks);
-    if (offsets.length !== blocks) return "no image data";
+    const offsets = ifd.entries.get(tiled ? T.tileOffsets : T.stripOffsets);
+    if (!offsets || offsets.count !== blocks || valueAt(tiff, offsets, 0) === null) return "no image data";
+    let counts = ifd.entries.get(tiled ? T.tileByteCounts : T.stripByteCounts);
+    if (counts && (counts.count > blocks || valueAt(tiff, counts, 0) === null)) counts = undefined;
 
     let colorMap: number[] = [];
     if (photometric === 3) {
@@ -572,9 +636,14 @@ function layoutOf(tiff: ParsedTiff, ifd: Ifd): Layout | string {
     return { ifd, width, height, bps, spp, compression, photometric, planar, predictor, tiled, blockW, blockH, offsets, counts, colorMap, alpha, jpegTables, t4Options, fillOrder };
 }
 
-/** The pages of a TIFF: main-chain images that are not reduced copies. */
+/** Says which parts of another image are see-through; not a picture of its own. */
+function isMask(tiff: ParsedTiff, ifd: Ifd): boolean {
+    return (int(tiff, ifd, T.subfileType, 0) & 4) !== 0 || int(tiff, ifd, T.photometric, 1) === 4;
+}
+
+/** The pages of a TIFF: main-chain images that are neither reduced copies nor masks. */
 function pagesOf(tiff: ParsedTiff): Ifd[] {
-    return tiff.ifds.filter((ifd) => ifd.main && (int(tiff, ifd, T.subfileType, 0) & 1) === 0);
+    return tiff.ifds.filter((ifd) => ifd.main && (int(tiff, ifd, T.subfileType, 0) & 1) === 0 && !isMask(tiff, ifd));
 }
 
 /** How many pages a TIFF holds, for the viewers' page controls. */
@@ -611,7 +680,7 @@ function pickLayout(tiff: ParsedTiff, maxEdge: number, pageIndex: number): Layou
     const target = Math.min(maxEdge, Math.max(page.width, page.height));
     let smaller: Layout | null = null;
     for (const ifd of tiff.ifds) {
-        if (ifd === page.ifd || ifd.chain !== page.ifd.chain) continue;
+        if (ifd === page.ifd || ifd.chain !== page.ifd.chain || isMask(tiff, ifd)) continue;
         const l = layoutOf(tiff, ifd);
         if (typeof l === "string") continue;
         if (Math.abs(l.width / l.height - ratio) >= 0.01 || Math.max(l.width, l.height) < target) continue;
@@ -624,67 +693,78 @@ function pickLayout(tiff: ParsedTiff, maxEdge: number, pageIndex: number): Layou
 export async function decodeTiff(tiff: ParsedTiff, maxEdge: number, decodeJpeg: JpegDecoder, pageIndex = 0): Promise<Raster> {
     const l = pickLayout(tiff, maxEdge, pageIndex);
     if (l.width * l.height > MAX_SOURCE_PIXELS) throw tooLarge();
-    const scaler = new RowDownscaler(l.width, l.height, maxEdge);
-    const across = Math.ceil(l.width / l.blockW);
+    const across = l.tiled ? Math.ceil(l.width / l.blockW) : 1;
     const down = Math.ceil(l.height / l.blockH);
     const planes = l.planar === 2 ? l.spp : 1;
-    const perPlane = (l.tiled ? across : 1) * down;
-    if (l.offsets.length < perPlane * planes) throw damaged("TIFF");
+    const perPlane = across * down;
+    const rowBytes = Math.ceil((l.blockW * (l.planar === 2 ? 1 : l.spp) * l.bps) / 8);
+    // A tile can be far wider than the picture, and its padding is unpacked too.
+    if (rowBytes * across * planes * l.height > MAX_UNPACKED_BYTES) throw tooLarge();
 
-    const blockSamples = l.planar === 2 ? 1 : l.spp;
-    const rowBytes = Math.ceil((l.blockW * blockSamples * l.bps) / 8);
-    // Strips go to the downscaler a row at a time, through one row buffer: a
-    // single-strip scan never needs more. Tiles need a band, a full-width row
-    // of tiles, because each tile only covers part of every row it holds.
-    const band = new Uint8Array(l.width * (l.tiled ? Math.min(l.blockH, l.height) : 1) * 4);
-
+    // Strips and tiles go to the downscaler one after the other, through one
+    // row buffer. Nothing is sized by how tall they are: a few bytes can claim
+    // a single one as big as the picture.
+    const scaler = new RowDownscaler(l.width, l.height, maxEdge, across > 1 ? l.blockH : 1);
+    const row = new Uint8Array(Math.min(l.blockW, l.width) * 4);
     const pause = makeYielder();
     for (let by = 0; by < down; by++) {
-        await pause();
-        const rows = Math.min(l.blockH, l.height - by * l.blockH);
         const y0 = by * l.blockH;
-        for (let bx = 0; bx < (l.tiled ? across : 1); bx++) {
+        const rows = Math.min(l.blockH, l.height - y0);
+        for (let bx = 0; bx < across; bx++) {
+            await pause();
             const x0 = bx * l.blockW;
             const cols = Math.min(l.blockW, l.width - x0);
-            const index = l.tiled ? by * across + bx : by;
-            // Where row r of this block lands in `band`, or null to push it straight away.
-            const at = (r: number) => (l.tiled ? (r * l.width + x0) * 4 : 0);
+            const index = by * across + bx;
             if (l.compression === 7) {
                 const raster = await decodeJpeg(jpegBlock(tiff, l, index));
                 for (let r = 0; r < rows; r++) {
-                    const d0 = at(r);
                     for (let c = 0; c < cols; c++) {
                         const s = (r * raster.width + c) * 4;
-                        const d = d0 + c * 4;
-                        band[d] = raster.data[s] ?? 0;
-                        band[d + 1] = raster.data[s + 1] ?? 0;
-                        band[d + 2] = raster.data[s + 2] ?? 0;
-                        band[d + 3] = 255;
+                        const d = c * 4;
+                        row[d] = raster.data[s] ?? 0;
+                        row[d + 1] = raster.data[s + 1] ?? 0;
+                        row[d + 2] = raster.data[s + 2] ?? 0;
+                        row[d + 3] = 255;
                     }
-                    if (!l.tiled) scaler.push(y0 + r, band);
+                    scaler.push(y0 + r, row, 0, x0, cols);
+                    if ((r & 15) === 15) await pause();
                 }
                 continue;
             }
-            const blocks: Uint8Array[] = [];
-            for (let p = 0; p < planes; p++) {
-                blocks.push(await decodeBlock(tiff, l, p * perPlane + index, rowBytes, l.tiled ? l.blockH : rows));
-            }
-            for (let r = 0; r < rows; r++) {
-                convertRow(tiff, l, blocks, r * rowBytes, cols, band, at(r));
-                if (!l.tiled) {
-                    scaler.push(y0 + r, band);
-                    if ((r & 63) === 63) await pause();
+            const readers = Array.from({ length: planes }, (_, p) => blockRows(tiff, l, p * perPlane + index, rowBytes, rows, pause));
+            try {
+                for (let r = 0; r < rows;) {
+                    const blocks: Uint8Array[] = [];
+                    for (const reader of readers) {
+                        const next = await reader.next();
+                        if (next.done) throw damaged("TIFF");
+                        blocks.push(next.value);
+                    }
+                    for (let at = 0; at < blocks[0]!.length; at += rowBytes, r++) {
+                        convertRow(tiff, l, blocks, at, cols, row);
+                        scaler.push(y0 + r, row, 0, x0, cols);
+                        if ((r & 15) === 15) await pause();
+                    }
                 }
+            } finally {
+                // Lets go of the decompressors, also when one plane is damaged.
+                for (const reader of readers) await reader.return();
             }
         }
-        if (l.tiled) for (let r = 0; r < rows; r++) scaler.push(y0 + r, band, r * l.width * 4);
     }
     return scaler.finish();
 }
 
+/** Where strip or tile `index` starts, and how long it is if the file says so. */
+function blockAt(tiff: ParsedTiff, l: Layout, index: number): { start: number; length: number | undefined } {
+    const length = l.counts && index < l.counts.count ? valueAt(tiff, l.counts, index)! : undefined;
+    return { start: valueAt(tiff, l.offsets, index)!, length };
+}
+
 /** A strip or tile as a complete JPEG, with the shared tables spliced in. */
 function jpegBlock(tiff: ParsedTiff, l: Layout, index: number): Uint8Array {
-    let data = tiff.bytes.subarray(l.offsets[index]!, l.offsets[index]! + (l.counts[index] ?? 0));
+    const { start, length = 0 } = blockAt(tiff, l, index);
+    let data = tiff.bytes.subarray(start, start + length);
     if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) throw damaged("TIFF");
     if (l.jpegTables && l.jpegTables.length >= 4) {
         // Tables: SOI ... EOI. Block: SOI ... EOI. Joined: tables minus EOI + block minus SOI.
@@ -698,6 +778,8 @@ function jpegBlock(tiff: ParsedTiff, l: Layout, index: number): Uint8Array {
     // An Adobe APP14 marker with transform 0 means "no colour transform" to
     // every decoder.
     if (l.photometric === 2 && !hasMarker(data, 0xee)) data = withAdobeNoTransform(data);
+    const size = jpegSize(data);
+    if (!size || !canHold(data.length, size.width, size.height)) throw damaged("TIFF");
     return data;
 }
 
@@ -723,31 +805,63 @@ function hasMarker(b: Uint8Array, marker: number): boolean {
     return false;
 }
 
-async function decodeBlock(tiff: ParsedTiff, l: Layout, index: number, rowBytes: number, rows: number): Promise<Uint8Array> {
-    const start = l.offsets[index]!;
-    const length = l.counts[index] ?? tiff.bytes.length - start;
+/**
+ * The rows of one strip or tile, a few at a time. A short last block is common,
+ * so what is missing reads as zero rather than refusing the whole image. The
+ * array handed out is filled again for the next rows.
+ */
+async function* blockRows(tiff: ParsedTiff, l: Layout, index: number, rowBytes: number, rows: number, pause: () => Promise<void>): AsyncGenerator<Uint8Array, void, undefined> {
+    const { start, length = tiff.bytes.length - start } = blockAt(tiff, l, index);
     if (start >= tiff.bytes.length) throw damaged("TIFF");
     const raw = tiff.bytes.subarray(start, Math.min(tiff.bytes.length, start + length));
-    const expected = rowBytes * rows;
-    if (expected > MAX_BLOCK_BYTES) throw tooLarge();
-    let out: Uint8Array;
+    const step = Math.min(rows, Math.max(1, Math.floor(PIECE_BYTES / rowBytes)));
+    const out = new Uint8Array(step * rowBytes);
+    let left = rows;
+    let filled = 0;
+    const ready = (size: number): Uint8Array => {
+        const part = out.subarray(0, size);
+        if (l.predictor === 2) undoPredictor(part, rowBytes, size / rowBytes, l.planar === 2 ? 1 : l.spp, l.bps, tiff.le);
+        left -= size / rowBytes;
+        filled = 0;
+        return part;
+    };
+    for await (const piece of unpack(raw, l, rowBytes, rows)) {
+        await pause();
+        for (let at = 0; at < piece.length && left > 0;) {
+            const size = Math.min(step, left) * rowBytes;
+            const take = Math.min(piece.length - at, size - filled);
+            out.set(piece.subarray(at, at + take), filled);
+            at += take;
+            filled += take;
+            if (filled === size) yield ready(size);
+        }
+        if (left === 0) return;
+    }
+    while (left > 0) {
+        const size = Math.min(step, left) * rowBytes;
+        out.fill(0, filled, size);
+        yield ready(size);
+    }
+}
+
+/** A zlib header as it should be: FillOrder says "reversed", the data says it is not. */
+const startsAsDeflate = (b: Uint8Array) => b.length > 1 && (b[0]! & 15) === 8 && ((b[0]! << 8) | b[1]!) % 31 === 0;
+
+/** What a strip or tile holds, in order and in pieces of any size. */
+function unpack(stored: Uint8Array, l: Layout, rowBytes: number, rows: number): Iterable<Uint8Array> | AsyncIterable<Uint8Array> {
+    // FillOrder 2 stores every byte with its lowest bit first, packed data too.
+    // The fax reader turns its own.
+    const deflate = l.compression === 8 || l.compression === 32946;
+    const turned = l.fillOrder === 2 && !FAX.has(l.compression) && !(deflate && startsAsDeflate(stored));
+    const raw = turned ? stored.map((b) => REVERSED[b]!) : stored;
     switch (l.compression) {
-        case 1: out = raw; break;
-        case 32773: out = unpackBits(raw, expected); break;
-        case 5: out = lzwDecode(raw, expected); break;
-        case 2: case 3: case 4: out = decodeFax(raw, l.tiled ? l.blockW : l.width, rows, l.compression, l.t4Options, l.fillOrder); break;
-        default: out = await inflate(raw, "deflate", expected); break;
+        case 1: return [raw];
+        case 32773: return packBitsPieces(raw, rowBytes * rows);
+        case 5: return lzwPieces(raw, rowBytes * rows);
+        case 2: case 3: case 4: return faxPieces(raw, l.blockW, rows, l.compression, l.t4Options, l.fillOrder);
+        // The planes of a picture are unpacked side by side, so they share the slice.
+        default: return inflatePieces(raw, "deflate", rowBytes * rows, Math.ceil(16384 / (l.planar === 2 ? l.spp : 1)));
     }
-    if (out.length < expected) {
-        // A short last block is common; pad rather than refuse the whole image.
-        const padded = new Uint8Array(expected);
-        padded.set(out);
-        out = padded;
-    } else if (out === raw && l.predictor === 2) {
-        out = raw.slice(0, expected); // the predictor rewrites it, and these are the caller's bytes
-    }
-    if (l.predictor === 2) undoPredictor(out, rowBytes, rows, l.planar === 2 ? 1 : l.spp, l.bps, tiff.le);
-    return out;
 }
 
 function undoPredictor(buf: Uint8Array, rowBytes: number, rows: number, spp: number, bps: number, le: boolean): void {
@@ -768,7 +882,7 @@ function undoPredictor(buf: Uint8Array, rowBytes: number, rows: number, spp: num
 }
 
 /** Fill `cols` RGBA pixels of `dest` from one row of decoded block(s). */
-function convertRow(tiff: ParsedTiff, l: Layout, blocks: Uint8Array[], rowStart: number, cols: number, dest: Uint8Array, destStart: number): void {
+function convertRow(tiff: ParsedTiff, l: Layout, blocks: Uint8Array[], rowStart: number, cols: number, dest: Uint8Array): void {
     const { bps, photometric } = l;
     const planar = blocks.length > 1;
     const stride = planar ? 1 : l.spp;
@@ -786,17 +900,19 @@ function convertRow(tiff: ParsedTiff, l: Layout, blocks: Uint8Array[], rowStart:
         return raw ? v : Math.round((v * 255) / max);
     };
 
-    for (let x = 0, d = destStart; x < cols; x++, d += 4) {
+    for (let x = 0, d = 0; x < cols; x++, d += 4) {
         let r: number, g: number, b: number;
         let a = 255;
         if (photometric === 2) {
             r = sample(x, 0); g = sample(x, 1); b = sample(x, 2);
             if (l.alpha) a = sample(x, 3);
         } else if (photometric === 3) {
+            if (l.alpha) a = sample(x, 1);
             const n = 1 << bps;
             const idx = sample(x, 0, true);
             r = l.colorMap[idx]! >> 8; g = l.colorMap[n + idx]! >> 8; b = l.colorMap[2 * n + idx]! >> 8;
         } else if (photometric === 5) {
+            if (l.alpha) a = sample(x, 4);
             const k = 255 - sample(x, 3);
             r = ((255 - sample(x, 0)) * k) / 255; g = ((255 - sample(x, 1)) * k) / 255; b = ((255 - sample(x, 2)) * k) / 255;
         } else {
@@ -810,89 +926,115 @@ function convertRow(tiff: ParsedTiff, l: Layout, blocks: Uint8Array[], rowStart:
 
 // ── Decompressors ──────────────────────────────────────────────────────────
 
-export function unpackBits(src: Uint8Array, expected: number): Uint8Array {
+/*
+ * Each one hands out what it has every PIECE_BYTES or so and goes on when asked
+ * for more, so a strip never exists in full and the page gets its turn while a
+ * long one is unpacked. `expected` is where the caller has enough. A piece is
+ * only good until the next one: its array is used again.
+ */
+
+/** All the pieces as one array of `expected` bytes, zeros where the data ends early. */
+function joined(pieces: Iterable<Uint8Array>, expected: number): Uint8Array {
     const out = new Uint8Array(expected);
-    let i = 0;
     let o = 0;
-    while (i < src.length && o < expected) {
-        const n = (src[i++]! << 24) >> 24;
-        if (n >= 0) {
-            const len = Math.min(n + 1, expected - o, src.length - i);
-            out.set(src.subarray(i, i + len), o);
-            i += n + 1;
-            o += len;
-        } else if (n !== -128) {
-            const len = Math.min(1 - n, expected - o);
-            out.fill(src[i++] ?? 0, o, o + len);
-            o += len;
-        }
+    for (const piece of pieces) {
+        out.set(piece.length > expected - o ? piece.subarray(0, expected - o) : piece, o);
+        o += piece.length;
+        if (o >= expected) break;
     }
     return out;
 }
 
-/** TIFF LZW: MSB-first codes, 9 to 12 bits, the "early change" width bump. */
+export function unpackBits(src: Uint8Array, expected: number): Uint8Array {
+    return joined(packBitsPieces(src, expected), expected);
+}
+
+function* packBitsPieces(src: Uint8Array, expected: number): Generator<Uint8Array, void, undefined> {
+    const out = new Uint8Array(Math.min(expected, PIECE_BYTES) + 128); // and one more run
+    let i = 0;
+    let o = 0;
+    let given = 0;
+    while (i < src.length && given + o < expected) {
+        if (o >= PIECE_BYTES) {
+            yield out.subarray(0, o);
+            given += o;
+            o = 0;
+        }
+        const n = (src[i++]! << 24) >> 24;
+        if (n >= 0) {
+            const len = Math.min(n + 1, src.length - i);
+            out.set(src.subarray(i, i + len), o);
+            i += n + 1;
+            o += len;
+        } else if (n !== -128) {
+            out.fill(src[i++] ?? 0, o, o + 1 - n);
+            o += 1 - n;
+        }
+    }
+    if (o) yield out.subarray(0, o);
+}
+
 export function lzwDecode(src: Uint8Array, expected: number): Uint8Array {
-    const out = new Uint8Array(expected);
+    return joined(lzwPieces(src, expected), expected);
+}
+
+/** TIFF LZW: MSB-first codes, 9 to 12 bits, the "early change" width bump. */
+function* lzwPieces(src: Uint8Array, expected: number): Generator<Uint8Array, void, undefined> {
+    const out = new Uint8Array(Math.min(expected, PIECE_BYTES) + 4096); // and one more string: none is longer than the table
     const prefix = new Int32Array(4096);
     const suffix = new Uint8Array(4096);
     const first = new Uint8Array(4096);
     const length = new Uint16Array(4096);
     for (let i = 0; i < 256; i++) { prefix[i] = -1; suffix[i] = i; first[i] = i; length[i] = 1; }
+    let state = { pos: 0, bits: 0, count: 0, width: 9, next: 258, old: -1 };
 
-    let o = 0;
-    let pos = 0;
-    let bits = 0;
-    let count = 0;
-    let width = 9;
-    let next = 258;
-    let old = -1;
-
-    // MSB-first bit buffer: at most 12 + 7 bits are ever held.
-    const read = (): number => {
-        while (count < width) {
-            if (pos >= src.length) return 257;
-            bits = ((bits << 8) | src[pos++]!) & 0xfffff;
-            count += 8;
-        }
-        count -= width;
-        return (bits >>> count) & ((1 << width) - 1);
-    };
-    const emit = (code: number): void => {
-        const len = length[code]!;
-        let c = code;
-        for (let k = len - 1; k >= 0; k--) {
-            if (o + k < expected) out[o + k] = suffix[c]!;
-            c = prefix[c]!;
-        }
-        o += len;
-    };
-
-    while (o < expected) {
-        const code = read();
-        if (code === 257) break;
-        if (code === 256) { width = 9; next = 258; old = -1; continue; }
-        if (old === -1) {
-            if (code > 255) break;
-            emit(code);
+    // Unpacks `want` bytes or a few more, 0 at the end. A plain function on
+    // variables of its own: inside the generator this loop takes half as long again.
+    const fill = (want: number): number => {
+        let { pos, bits, count, width, next, old } = state;
+        let o = 0;
+        while (o < want) {
+            // MSB-first bit buffer: at most 12 + 7 bits are ever held.
+            while (count < width && pos < src.length) {
+                bits = ((bits << 8) | src[pos++]!) & 0xfffff;
+                count += 8;
+            }
+            if (count < width) break;
+            count -= width;
+            const code = (bits >>> count) & ((1 << width) - 1);
+            if (code === 256) { width = 9; next = 258; old = -1; continue; }
+            if (code === 257 || code > (old < 0 ? 255 : next)) {
+                // The end, or a code that means nothing yet: what follows is not read.
+                pos = src.length;
+                count = 0;
+                break;
+            }
+            if (old >= 0 && next < 4096) {
+                prefix[next] = old;
+                suffix[next] = first[code < next ? code : old]!;
+                first[next] = first[old]!;
+                length[next] = length[old]! + 1;
+                next++;
+            }
+            const end = o + length[code]!;
+            for (let k = end - 1, c = code; k >= o; k--) {
+                out[k] = suffix[c]!;
+                c = prefix[c]!;
+            }
+            o = end;
             old = code;
-            continue;
+            if (next + 1 >= 1 << width && width < 12) width++;
         }
-        if (next < 4096) {
-            let firstChar: number;
-            if (code < next) firstChar = first[code]!;
-            else if (code === next) firstChar = first[old]!;
-            else break;
-            prefix[next] = old;
-            suffix[next] = firstChar;
-            first[next] = first[old]!;
-            length[next] = length[old]! + 1;
-            next++;
-        }
-        emit(code);
-        old = code;
-        if (next + 1 >= 1 << width && width < 12) width++;
+        state = { pos, bits, count, width, next, old };
+        return o;
+    };
+
+    for (let given = 0; given < expected;) {
+        const o = fill(Math.min(expected - given, PIECE_BYTES));
+        if (!o) return;
+        yield out.subarray(0, o);
+        given += o;
     }
-    return out;
 }
 
 /**
@@ -903,41 +1045,59 @@ export function lzwDecode(src: Uint8Array, expected: number): Uint8Array {
 async function inflate(data: Uint8Array, format: "deflate" | "deflate-raw", limit: number): Promise<Uint8Array> {
     const out = new Uint8Array(limit);
     let o = 0;
-    let stopped = false;
+    for await (const piece of inflatePieces(data, format, limit)) {
+        const take = Math.min(piece.length, limit - o);
+        out.set(take === piece.length ? piece : piece.subarray(0, take), o);
+        o += take;
+        if (o === limit) break;
+    }
+    return o === limit ? out : out.subarray(0, o);
+}
+
+async function* inflatePieces(data: Uint8Array, format: "deflate" | "deflate-raw", expected: number, slice = 16384): AsyncGenerator<Uint8Array, void, undefined> {
     const stream = new DecompressionStream(format);
     const writer = stream.writable.getWriter();
     const reader = stream.readable.getReader();
-    // Feed the input in small slices, waiting on backpressure. Handed the
-    // whole input at once, the decompressor expands all of it before anyone
-    // can stop it: a 1MB bomb becomes a gigabyte. A slice of 16KB can expand
-    // to ~16MB at most before the limit below is checked.
-    const feeding = (async () => {
-        for (let at = 0; at < data.length && !stopped; at += 16384) {
-            await writer.ready;
-            await writer.write(data.subarray(at, Math.min(data.length, at + 16384)) as Uint8Array<ArrayBuffer>);
-        }
-        if (!stopped) await writer.close();
-    })().catch(() => {});
-    try {
-        while (o < limit) {
+    // Taken out as soon as it is there: a stream that fails drops what it still
+    // holds, and what was decoded before the failure is kept, so a truncated
+    // strip still shows.
+    let got: Uint8Array[] = [];
+    let total = 0;
+    const taking = (async () => {
+        while (total < expected) {
             const { done, value } = await reader.read();
             if (done) break;
-            const take = Math.min(value.length, limit - o);
-            out.set(take === value.length ? value : value.subarray(0, take), o);
-            o += take;
+            got.push(value);
+            total += value.length;
         }
-    } catch {
-        // Some writers emit raw Deflate under the zlib tag. Data decoded
-        // before a late error is kept: a truncated strip still shows.
-        if (o === 0 && format === "deflate") return inflate(data, "deflate-raw", limit);
-        if (o === 0) throw damaged("file");
+        return true;
+    })().catch(() => false);
+    try {
+        // Feed the input in small slices, each when the last one is used up.
+        // Handed the whole input at once, the decompressor expands all of it
+        // before anyone can stop it: a 1MB bomb becomes a gigabyte. A slice of
+        // 16KB can expand to ~16MB at most. The last byte goes in alone: where
+        // a file was cut off the stream fails there, with all the rest out.
+        const last = data.length - 1;
+        for (let at = 0, open = true; open;) {
+            const to = at < last ? Math.min(last, at + slice) : data.length;
+            const fed = at < to ? writer.write(data.subarray(at, to) as Uint8Array<ArrayBuffer>) : writer.close();
+            open = (await Promise.race([fed.then(() => true, () => false), taking.then(() => false)])) && at < to;
+            if (!open) await taking;
+            at = to;
+            const pieces = got;
+            got = [];
+            yield* pieces;
+        }
     } finally {
-        stopped = true;
         reader.cancel().catch(() => {});
         writer.abort().catch(() => {});
-        await feeding;
+        await taking;
     }
-    return o === limit ? out : out.subarray(0, o);
+    if (total || (await taking)) return;
+    if (format !== "deflate") throw damaged("file");
+    // Some writers emit raw Deflate under the zlib tag.
+    yield* inflatePieces(data, "deflate-raw", expected, slice);
 }
 
 // ── CCITT fax (TIFF compression 2, 3 and 4) ───────────────────────────────
@@ -1162,14 +1322,25 @@ function faxLine2D(r: FaxBits, ref: number[], width: number): number[] | null | 
  * the rest stay white.
  */
 export function decodeFax(src: Uint8Array, width: number, rows: number, compression: number, t4Options: number, fillOrder: number): Uint8Array {
+    return joined(faxPieces(src, width, rows, compression, t4Options, fillOrder), Math.ceil(width / 8) * rows);
+}
+
+function* faxPieces(src: Uint8Array, width: number, rows: number, compression: number, t4Options: number, fillOrder: number): Generator<Uint8Array, void, undefined> {
     const data = fillOrder === 2 ? src.map((b) => REVERSED[b]!) : src;
     const rowBytes = Math.ceil(width / 8);
-    const out = new Uint8Array(rowBytes * rows);
+    const step = Math.min(rows, Math.max(1, Math.floor(PIECE_BYTES / rowBytes)));
+    const out = new Uint8Array(rowBytes * step);
+    let held = 0; // rows in `out`
     const r = new FaxBits(data);
     const g3TwoD = compression === 3 && (t4Options & 1) === 1;
     const sentinels = [width, width, width];
     let ref: number[] = sentinels.slice();
     for (let row = 0; row < rows; row++) {
+        if (held === step) {
+            yield out;
+            out.fill(0);
+            held = 0;
+        }
         let twoD = compression === 4;
         if (compression === 2) {
             r.align(); // Modified Huffman: every row starts on a byte
@@ -1183,10 +1354,10 @@ export function decodeFax(src: Uint8Array, width: number, rows: number, compress
         }
         const line = twoD ? faxLine2D(r, ref, width) : faxLine1D(r, width);
         if (line === null || line === "eofb") break;
-        paintRow(out, row * rowBytes, line, width);
+        paintRow(out, held++ * rowBytes, line, width);
         ref = line.concat(sentinels);
     }
-    return out;
+    if (held) yield out.subarray(0, held * rowBytes);
 }
 
 // ── Embedded JPEGs (camera RAW) ────────────────────────────────────────────
@@ -1236,7 +1407,7 @@ function scanJpeg(b: Uint8Array, start: number, limit: number): { info: JpegInfo
         if (p + 4 > end) return fail(end);
         const len = (b[p + 2]! << 8) | b[p + 3]!;
         if (len < 2 || p + 2 + len > end) return fail(p);
-        if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+        if (isFrame(m)) {
             sof = m;
             height = (b[p + 5]! << 8) | b[p + 6]!;
             width = (b[p + 7]! << 8) | b[p + 8]!;
@@ -1245,6 +1416,35 @@ function scanJpeg(b: Uint8Array, start: number, limit: number): { info: JpegInfo
         if (m === 0xda) scanned = true;
     }
     return fail(end);
+}
+
+/** A frame header (SOF), the one that says how big the image is. */
+function isFrame(marker: number): boolean {
+    return marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+}
+
+/** The size in a JPEG's frame header, found the way decoders find it: whatever lies between two segments is skipped. */
+function jpegSize(b: Uint8Array): { width: number; height: number } | null {
+    let p = 2;
+    for (;;) {
+        p = b.indexOf(0xff, p);
+        if (p < 0 || p + 9 > b.length) return null;
+        const m = b[p + 1]!;
+        if (m === 0xff) p++;
+        else if (m <= 0x01 || (m >= 0xd0 && m <= 0xd7)) p += 2;
+        else if (m >= 0xd8 && m <= 0xda) return null;
+        else if (isFrame(m)) return { height: (b[p + 5]! << 8) | b[p + 6]!, width: (b[p + 7]! << 8) | b[p + 8]! };
+        else p += 2 + Math.max(2, (b[p + 2]! << 8) | b[p + 3]!);
+    }
+}
+
+/**
+ * Whether a JPEG of `bytes` bytes can hold an image of this size: it spends at
+ * least one bit on every 8 x 8 block. The browser makes room for what the
+ * header says before it looks any further, which can be gigabytes.
+ */
+function canHold(bytes: number, width: number, height: number): boolean {
+    return width * height <= bytes * 8 * 64;
 }
 
 /**
@@ -1268,7 +1468,7 @@ export function findLargestEmbeddedJpeg(bytes: Uint8Array): Uint8Array | null {
         const { info, reached } = scanJpeg(bytes, i, i + budget);
         budget -= Math.max(2, reached - i);
         if (!info) { i += 2; continue; }
-        const drawable = info.sof === 0xc0 || info.sof === 0xc1 || info.sof === 0xc2;
+        const drawable = (info.sof === 0xc0 || info.sof === 0xc1 || info.sof === 0xc2) && canHold(info.end - i, info.width, info.height);
         if (drawable && (!best || info.width * info.height > best.info.width * best.info.height)) best = { start: i, info };
         // An EXIF thumbnail lives inside its JPEG's APP1; skipping to the end
         // of the outer JPEG skips it, which is fine: it is the smaller one.
@@ -1290,6 +1490,38 @@ function jpegHasExif(b: Uint8Array): boolean {
 }
 
 // ── PSD / PSB ──────────────────────────────────────────────────────────────
+
+/**
+ * Does the flattened picture come with its transparency? Then the first channel
+ * after the colours is it, and the number of layers is written as a negative
+ * one. Without that, a further channel is a selection somebody saved. Documents
+ * of 16 bits keep their layers in a block of their own (Lr16).
+ */
+function hasMergedAlpha(view: DataView, start: number, length: number, big: boolean): boolean {
+    const end = Math.min(view.byteLength, start + length);
+    const size = big ? 8 : 4;
+    const sizeAt = (p: number, wide: boolean) => (wide ? Number(view.getBigUint64(p)) : view.getUint32(p));
+    if (start + size + 2 > end) return false;
+    const info = sizeAt(start, big);
+    if (info > 0) return view.getInt16(start + size) < 0;
+    let p = start + size;
+    if (p + 4 > end) return false;
+    p += 4 + view.getUint32(p);
+    for (let i = 0; i < 1000 && p + 8 + size + 2 <= end; i++) {
+        const key = view.getUint32(p + 4);
+        const wide = big && PSB_WIDE_KEYS.has(key);
+        const len = sizeAt(p + 8, wide);
+        const data = p + 8 + (wide ? 8 : 4);
+        if (key === 0x4c723136) return len >= 2 && data + 2 <= end && view.getInt16(data) < 0;
+        p = data + Math.ceil(len / 4) * 4;
+    }
+    return false;
+}
+
+/** The blocks whose length takes eight bytes in a large document: LMsk Lr16 Lr32 Layr Mt16 Mt32 Mtrn Alph FMsk lnk2 FEid FXid PxSD. */
+const PSB_WIDE_KEYS: ReadonlySet<number> = new Set(
+    ["LMsk", "Lr16", "Lr32", "Layr", "Mt16", "Mt32", "Mtrn", "Alph", "FMsk", "lnk2", "FEid", "FXid", "PxSD"]
+        .map((k) => ((k.charCodeAt(0) << 24) | (k.charCodeAt(1) << 16) | (k.charCodeAt(2) << 8) | k.charCodeAt(3)) >>> 0));
 
 /** Photoshop's flattened composite: what the document looks like with every layer applied. */
 export async function decodePsd(bytes: Uint8Array, maxEdge: number): Promise<Raster> {
@@ -1318,15 +1550,18 @@ export async function decodePsd(bytes: Uint8Array, maxEdge: number): Promise<Ras
     p += 4 + view.getUint32(p);
     need(p + (big ? 8 : 4));
     const layerLen = big ? Number(view.getBigUint64(p)) : view.getUint32(p);
-    p += (big ? 8 : 4) + layerLen;
+    const layersAt = p + (big ? 8 : 4);
+    p = layersAt + layerLen;
     need(p + 2);
     const compression = view.getUint16(p);
     p += 2;
     if (compression !== 0 && compression !== 1) throw unsupported("This Photoshop file stores its preview in a way the browser cannot read yet.");
 
     const rowBytes = depth === 1 ? Math.ceil(width / 8) : width * (depth / 8);
-    const used = mode === 3 ? 3 : mode === 4 ? 4 : 1;
-    if (channels < used) throw damaged("Photoshop file");
+    const colors = mode === 3 ? 3 : mode === 4 ? 4 : 1;
+    if (channels < colors) throw damaged("Photoshop file");
+    const alpha = depth > 1 && channels > colors && hasMergedAlpha(view, layersAt, layerLen, big);
+    const used = colors + (alpha ? 1 : 0);
 
     // The file must hold what the header promises BEFORE anything is sized
     // from the header: a 64-byte file can claim a height of 300 million.
@@ -1377,7 +1612,13 @@ export async function decodePsd(bytes: Uint8Array, maxEdge: number): Promise<Ras
             } else {
                 rgba[d] = rgba[d + 1] = rgba[d + 2] = v(0);
             }
-            rgba[d + 3] = 255;
+            const a = alpha ? v(colors) : 255;
+            rgba[d + 3] = a;
+            if (a > 0 && a < 255) {
+                // The flattened picture lies on white. Take the white out again
+                // where something shows through, or it stays as a pale rim.
+                for (let c = d; c < d + 3; c++) rgba[c] = Math.max(0, Math.min(255, Math.round(((rgba[c]! - 255 + a) * 255) / a)));
+            }
         }
         scaler.push(y, rgba);
     }

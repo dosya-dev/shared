@@ -53,7 +53,12 @@ export function applyDismiss(state: InboxState, id: string): InboxState {
 export function mergeInboxPages(pages: NotificationItem[][]): NotificationItem[] {
   const seen = new Map<string, NotificationItem>();
   for (const page of pages) {
-    for (const it of page) if (!seen.has(it.id)) seen.set(it.id, it);
+    for (const it of page) {
+      // Later pages were asked for later, so their copy is the newer one. Read
+      // stays read: a copy from before that must not make it look new again.
+      const had = seen.get(it.id);
+      if (!had || !isUnread(it) || isUnread(had)) seen.set(it.id, it);
+    }
   }
   return [...seen.values()].sort((a, b) => b.created_at - a.created_at);
 }
@@ -68,16 +73,31 @@ export function nextCursor(items: NotificationItem[], limit: number): number | n
 }
 
 /**
+ * The newest notification seen so far. `lastLatestAt` is its time, 0 when the
+ * inbox was empty, and null before the first poll.
+ */
+export interface SummaryBaseline {
+  lastLatestId: string | null;
+  lastLatestAt?: number | null;
+}
+
+/**
  * Fold a summary poll into badge state. `hasNew` is deliberately false on the
  * first poll: with no baseline, every existing notification would look new and
  * the client would fire an arrival toast for history.
  */
 export function applySummary(
-  prev: { lastLatestId: string | null },
+  prev: SummaryBaseline,
   summary: NotificationSummary,
-): { unread: number; lastLatestId: string | null; hasNew: boolean } {
-  const newId = summary.latest?.id ?? prev.lastLatestId;
-  const hasNew =
-    !!summary.latest && summary.latest.id !== prev.lastLatestId && prev.lastLatestId !== null;
-  return { unread: summary.unread, lastLatestId: newId ?? null, hasNew };
+): { unread: number; hasNew: boolean } & Required<SummaryBaseline> {
+  const { latest, unread } = summary;
+  const seenAt = prev.lastLatestAt ?? (prev.lastLatestId === null ? null : 0);
+  // The one now on top is older: the newest was dismissed, nothing arrived.
+  if (!latest || (seenAt !== null && latest.created_at < seenAt)) {
+    return { unread, lastLatestId: prev.lastLatestId, lastLatestAt: seenAt ?? 0, hasNew: false };
+  }
+  return {
+    unread, lastLatestId: latest.id, lastLatestAt: latest.created_at,
+    hasNew: seenAt !== null && latest.id !== prev.lastLatestId,
+  };
 }

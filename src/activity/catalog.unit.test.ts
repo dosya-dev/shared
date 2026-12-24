@@ -112,3 +112,12 @@ describe("parseUA", () => {
     expect(parseUA("dosya-cli/1.2.0")).toEqual({ browser: "Unknown", os: "" });
   });
 });
+
+describe("names that every object has", () => {
+  it("are unknown categories and actions like any other", () => {
+    for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      expect(actionsForCategories([name])).toEqual(actionsForCategories([]));
+      expect(actionPhrase(name)).toBe(name.replace(/_/g, " "));
+    }
+  });
+});

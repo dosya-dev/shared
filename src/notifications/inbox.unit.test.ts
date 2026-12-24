@@ -105,7 +105,7 @@ describe("nextCursor", () => {
 describe("applySummary", () => {
   it("does not report hasNew on the very first poll", () => {
     expect(applySummary({ lastLatestId: null }, { unread: 3, latest: item({ id: "x" }) }))
-      .toEqual({ unread: 3, lastLatestId: "x", hasNew: false });
+      .toEqual({ unread: 3, lastLatestId: "x", lastLatestAt: 1000, hasNew: false });
   });
 
   it("reports hasNew when the latest id changes after a known baseline", () => {
@@ -115,7 +115,29 @@ describe("applySummary", () => {
   });
 
   it("keeps the previous id when the summary has no latest", () => {
-    expect(applySummary({ lastLatestId: "x" }, { unread: 0, latest: null }))
-      .toEqual({ unread: 0, lastLatestId: "x", hasNew: false });
+    expect(applySummary({ lastLatestId: "x", lastLatestAt: 1000 }, { unread: 0, latest: null }))
+      .toEqual({ unread: 0, lastLatestId: "x", lastLatestAt: 1000, hasNew: false });
+  });
+
+  it("an older one on top after the newest was dismissed is not new", () => {
+    const seen = applySummary({ lastLatestId: null }, { unread: 2, latest: item({ id: "new", created_at: 2000 }) });
+    const after = applySummary(seen, { unread: 1, latest: item({ id: "old", created_at: 1000 }) });
+    expect(after).toEqual({ unread: 1, lastLatestId: "new", lastLatestAt: 2000, hasNew: false });
+    expect(applySummary(after, { unread: 2, latest: item({ id: "newer", created_at: 3000 }) }).hasNew).toBe(true);
+  });
+
+  it("the first one to arrive in an empty inbox is new", () => {
+    const empty = applySummary({ lastLatestId: null }, { unread: 0, latest: null });
+    expect(applySummary(empty, { unread: 1, latest: item({ id: "first" }) }).hasNew).toBe(true);
+  });
+});
+
+describe("a notification that is on two pages", () => {
+  it("is shown as its later copy, and stays read once it was read", () => {
+    const old = item({ id: "a", title: "before" });
+    const read = item({ id: "a", title: "after", read_at: 9 });
+    expect(mergeInboxPages([[old], [read]])).toEqual([read]);
+    expect(mergeInboxPages([[read], [old]])).toEqual([read]);
+    expect(mergeInboxPages([[old], [item({ id: "a", title: "after" })]])[0].title).toBe("after");
   });
 });

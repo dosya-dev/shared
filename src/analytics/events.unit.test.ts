@@ -24,6 +24,17 @@ describe("the relay's allow-list", () => {
     });
 });
 
+describe("a started upload", () => {
+    it("counts once, whether the file goes in one request or opens a session first", () => {
+        expect(activityFromApi("PUT", "/api/upload/file?workspace_id=w_1&file_name=note.txt")).toEqual({ name: "upload_start" });
+        expect(activityFromApi("POST", "/api/upload/init")).toEqual({ name: "upload_start" });
+        // The bytes and the end of a session belong to the start that init counted.
+        expect(activityFromApi("PUT", "/api/upload/us_1")).toBeNull();
+        expect(activityFromApi("PUT", "/api/upload/us_1/part")).toBeNull();
+        expect(activityFromApi("POST", "/api/upload/us_1/complete")).toBeNull();
+    });
+});
+
 describe("activityFromApi feedback routes", () => {
     it("maps each feedback route to its event with no params", () => {
         expect(activityFromApi("POST", "/api/feedback")).toEqual({ name: "feedback_sent" });
@@ -54,6 +65,27 @@ describe("cleanRelayEvent", () => {
         expect(cleanRelayEvent("login", { method: { nested: "x" } })).toEqual({ name: "login" });
         expect(cleanRelayEvent("login", { method: "x".repeat(65) })).toEqual({ name: "login" });
         expect(cleanRelayEvent("login", ["password"])).toEqual({ name: "login" });
+    });
+
+    it("gives each event its own parameters only, and only categories in them", () => {
+        // `method` belongs to signing in, `screen` to a page view.
+        expect(cleanRelayEvent("file_upload", { method: "password", screen: "/files", kind: "file" })).toEqual({ name: "file_upload" });
+        expect(cleanRelayEvent("file_download", { kind: "passport.pdf" })).toEqual({ name: "file_download" });
+        expect(cleanRelayEvent("file_download", { kind: 734003200 })).toEqual({ name: "file_download" });
+        expect(cleanRelayEvent("file_download", { kind: "734003200" })).toEqual({ name: "file_download" });
+        expect(cleanRelayEvent("file_delete", { batch: "photos" })).toEqual({ name: "file_delete" });
+        expect(cleanRelayEvent("page_view", { screen: "/file/:id/calendar" })).toEqual({ name: "page_view", params: { screen: "/file/:id/calendar" } });
+        expect(cleanRelayEvent("page_view", { screen: "/passport.pdf" })).toEqual({ name: "page_view" });
+    });
+
+    it("lets every event through that the apps derive from their own requests", () => {
+        for (const event of [activityFromApi("POST", "/api/files/batch-delete"), activityFromApi("POST", "/api/auth/2fa/verify"), activityFromApi("GET", "/api/search/content")]) {
+            expect(cleanRelayEvent(event!.name, event!.params)).toEqual(event);
+        }
+        expect(cleanRelayEvent("purchase_complete", { store: "app_store" })).toEqual({ name: "purchase_complete", params: { store: "app_store" } });
+        for (const bytes of [1, 5e6, 5e7, 5e8, 5e9, 5e10]) {
+            expect(cleanRelayEvent("file_upload", { size_band: sizeBand(bytes) })?.params).toEqual({ size_band: sizeBand(bytes) });
+        }
     });
 
     it("does not let a client set what the relay stamps", () => {

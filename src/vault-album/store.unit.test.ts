@@ -411,6 +411,21 @@ describe("the photo index", () => {
     expect(await store.readThumb(ref)).toEqual(new Uint8Array([5]));
   });
 
+  it("thumbNames asks for the listing again even when both calls fall into the same millisecond", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    try {
+      const space = fakeSpace();
+      seedSystem(space);
+      const store = createVaultAlbumStore(space.ops, clock());
+      const ref = "0/b-aaaaaaaaaaaaaaaa.webp";
+      expect(await store.thumbNames([entry("b", { thumb: ref })])).toEqual(new Set());
+      space.addFile(ALBUM_SYS_THUMBS.id, "thumbs-0.bin", encodeThumbShard({ v: 1, shard: 0, items: new Map([["b-aaaaaaaaaaaaaaaa.webp", new Uint8Array([5])]]) }));
+      expect(await store.thumbNames([entry("b", { thumb: ref })])).toEqual(new Set([ref]));
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it("pruneIndex spares a thumb a live index entry names, even when a concurrent backfill added it after the walk", async () => {
     const space = fakeSpace();
     const store = createVaultAlbumStore(space.ops, clock());
